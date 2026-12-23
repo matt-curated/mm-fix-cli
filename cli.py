@@ -3,9 +3,11 @@
 import argparse
 import asyncio
 import contextlib
+import contextvars
 from collections import deque
 from dataclasses import asdict
 from datetime import datetime, timezone
+import functools
 import importlib.util
 import io
 import json
@@ -19,7 +21,7 @@ import sys
 import time
 
 from catalog import MetadataCollector, load_catalog, resolve_markets
-from fix_runtime import Halt, Journal, dec, uid
+from fix_runtime import MAX_QUEUED_MESSAGES, Halt, Journal, dec, uid
 from quickfix_adapter import DEFAULT_SDK, create_session_factory, load_sdk, request_identity
 
 HERE = Path(__file__).resolve().parent
@@ -27,6 +29,9 @@ ORDER_TYPES = {'limit': '2', 'stop': '3', 'stop-limit': '4', 'mit': 'J'}
 TIFS = {'gtc': '1', 'ioc': '3', 'fok': '4'}
 FILTERS = {'all': '0', 'limit': '1', 'stop': '2'}
 TERMINAL = {'2', '4', '8', 'C'}
+RECEIVE_BATCH = 256
+SLICE_SECONDS = 0.003
+SEND_BATCH = 32
 
 
 class CommandError(Halt):
@@ -60,6 +65,9 @@ def session_role(value):
     return value
 
 
+# Built once: building it looks up a translation file per argument, and while the
+# FIX thread is busy with received messages each lookup may wait for that thread.
+@functools.lru_cache(maxsize=None)
 def parser(shell=False):
     p = Parser(prog='curated', description=__doc__)
     if not shell:
@@ -209,7 +217,35 @@ class Output:
             self.file.close()
 
 
+class Turn:
+    """Long work on the event loop, in slices: over() lets every other task run
+    once this one has held the loop for SLICE_SECONDS."""
+    def __init__(self):
+        self.began = time.monotonic()
+
+    async def over(self):
+        if time.monotonic() - self.began < SLICE_SECONDS:
+            return False
+        await asyncio.sleep(0)
+        self.began = time.monotonic()
+        return True
+
+
+class Outgoing:
+    """A request waiting to be sent. turn: its final checks may run. checked:
+    they passed (True), or it is not to be sent. sent: it is on its way."""
+    def __init__(self, role, session, request):
+        self.role, self.session, self.request = role, session, request
+        loop = asyncio.get_running_loop()
+        self.turn, self.checked, self.sent = loop.create_future(), loop.create_future(), loop.create_future()
+
+
 class Client:
+    # Sessions whose messages are handled before those already waiting on the
+    # others. Only for a track() that tells an older report from a newer one:
+    # the order of messages is then kept within a session, not between them.
+    urgent_roles = ()
+
     def __init__(self, cfg, config_dir, journal_path, output, timeout=15, *, allow_local=False):
         from testnet_smoke import validate_target
         if not (allow_local and cfg['connection']['host'] == '127.0.0.1' and not cfg.get('fix_config_file')):
@@ -244,36 +280,73 @@ class Client:
                  'value': '<redacted>' if tag in (95, 96, 553, 554) else value} for tag, value in msg.fields]}
 
     async def pump(self):
-        try:
-            while True:
-                role, msg = await self.queue.get()
+        # An OrderMassStatusRequest (AF) answers with a report per open order,
+        # thousands at once. Whatever has already arrived shares one journal
+        # commit, and is worked through in slices: sessions in urgent_roles
+        # and requests waiting to be sent go between two slices.
+        urgent, rest = deque(), deque()
+
+        def sort():
+            while not self.queue.empty():
+                role, msg = self.queue.get_nowait()
+                (urgent if role in self.urgent_roles else rest).append((role, msg))
+            if len(urgent) + len(rest) > MAX_QUEUED_MESSAGES:
+                raise Halt('application receive backlog')
+
+        def take(source):
+            batch = [source.popleft() for _ in range(min(len(source), RECEIVE_BATCH))]
+            self.journal.record_all([('RX', {'session': role, 'fields': msg.fields})
+                                     for role, msg in batch if role != 'ERROR'])
+            return batch
+
+        def handle(batch):
+            for role, msg in batch:
                 if role == 'ERROR':
                     raise Halt(msg)
-                self.journal.record('RX', {'session': role, 'fields': msg.fields})
-                self.history.append((role, msg))
-                self.track(msg)
-                if self.watching and self.matches(role, msg, self.watching):
-                    self.output.emit('fix', **self.event(role, msg))
-                if top(msg, 35) in ('j', '3'):
-                    waiter = self.reject_waiter(role, msg)
-                    if waiter is None:
-                        self.output.emit('unmatched-reject', **self.event(role, msg))
-                    else:
-                        # A correlated reject is a final reply even when the
-                        # ordinary collector expects multiple AF/MD fragments.
-                        waiter['rows'].append(msg)
-                        waiter['future'].set_result(waiter['rows'])
-                    continue
-                for waiter in list(self.waiters):
-                    if not waiter['future'].done() and waiter['role'] == role:
-                        if waiter['accept'](msg):
-                            waiter['rows'].append(msg)
-                            if waiter['done'](waiter['rows']):
-                                waiter['future'].set_result(waiter['rows'])
+                self.receive(role, msg)
+
+        try:
+            while True:
+                if not rest:
+                    role, msg = await self.queue.get()
+                    (urgent if role in self.urgent_roles else rest).append((role, msg))
+                sort()
+                while urgent:
+                    handle(take(urgent))
+                turn = Turn()
+                for item in take(rest) if rest else ():
+                    if await turn.over():
+                        sort()
+                        while urgent:
+                            handle(take(urgent))
+                    handle([item])
+                await asyncio.sleep(0)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             self.fail(str(exc))
+
+    def receive(self, role, msg):
+        self.history.append((role, msg))
+        self.track(msg)
+        if self.watching and self.matches(role, msg, self.watching):
+            self.output.emit('fix', **self.event(role, msg))
+        if top(msg, 35) in ('j', '3'):
+            waiter = self.reject_waiter(role, msg)
+            if waiter is None:
+                self.output.emit('unmatched-reject', **self.event(role, msg))
+            else:
+                # A correlated reject is a final reply even when the
+                # ordinary collector expects multiple AF/MD fragments.
+                waiter['rows'].append(msg)
+                waiter['future'].set_result(waiter['rows'])
+            return
+        for waiter in list(self.waiters):
+            if not waiter['future'].done() and waiter['role'] == role:
+                if waiter['accept'](msg):
+                    waiter['rows'].append(msg)
+                    if waiter['done'](waiter['rows']):
+                        waiter['future'].set_result(waiter['rows'])
 
     def fail(self, reason, *, announce=True):
         self.failure = str(reason)
@@ -411,26 +484,95 @@ class Client:
     async def before_send(self, role, request):
         """Override to recheck order controls after pacing, just before I/O."""
 
-    async def send(self, role, request):
-        session = await self.connect(role)
+    def before_transmit(self):
+        """Override to make what before_send recorded durable, for all the
+        requests about to be sent together."""
+
+    def _pace(self):
         rate = float(self.cfg.get('max_application_messages_per_second', 0))
         if not math.isfinite(rate) or rate < 0:
             raise CommandError('max_application_messages_per_second must be finite and nonnegative; 0 disables local pacing')
-        async with self.send_lock:
-            if rate:
-                await asyncio.sleep(max(0, self.last_send + 1 / rate - time.monotonic()))
+        return rate
+
+    async def send(self, role, request):
+        """Requests waiting at the same time are checked, recorded and sent
+        together, in the order they came: each on its own would wait for the
+        disk writes of all those before it."""
+        session = await self.connect(role)
+        self._pace()
+        if not hasattr(self, '_outgoing'):
+            self._outgoing, self._sender = deque(), None
+        item = Outgoing(role, session, request)
+        self._outgoing.append(item)
+        if self._sender is None or self._sender.done():
+            # Of no request in particular, so not in this one's context.
+            self._sender = contextvars.Context().run(asyncio.create_task, self._send_waiting())
+        try:
+            await item.turn
             if self.failure or self.closing:
                 raise Halt(self.failure or 'Client is closing')
             await self.before_send(role, request)
             for waiter in self.waiters:
                 if waiter.get('request') is request:
                     waiter['sending'] = True
-            self.last_send = time.monotonic()
-            await session.send_request(request)
+            item.checked.set_result(True)
+            # Cancelled from here on, it is sent all the same.
+            await item.sent
+        finally:
+            if item in self._outgoing:
+                self._outgoing.remove(item)
+            if not item.checked.done():
+                item.checked.set_result(False)
+
+    async def _send_waiting(self):
+        while self._outgoing:
+            async with self.send_lock:
+                rate = self._pace()
+                if rate:
+                    await asyncio.sleep(max(0, self.last_send + 1 / rate - time.monotonic()))
+                batch = [self._outgoing.popleft() for _ in range(min(len(self._outgoing), 1 if rate else SEND_BATCH))]
+                for item in batch:
+                    if not item.turn.done():
+                        item.turn.set_result(None)
+                ready = [item for item in batch if await item.checked]
+                if not ready:
+                    continue
+                self.last_send = time.monotonic()
+                try:
+                    self.before_transmit()
+                    for session in dict.fromkeys(item.session for item in ready):
+                        await self._transmit(session, [item for item in ready if item.session is session])
+                except BaseException as exc:
+                    for item in ready:
+                        if not item.sent.done():
+                            item.sent.set_exception(Halt('Sending stopped: ' + (str(exc) or type(exc).__name__)))
+                            item.sent.exception()  # Its request may have been cancelled.
+                    if not isinstance(exc, Exception):
+                        raise
+
+    async def _transmit(self, session, items):
+        requests = [item.request for item in items]
+        if hasattr(session, 'send_requests'):
+            errors = await session.send_requests(requests)
+        else:
+            errors = []
+            for request in requests:
+                try:
+                    errors.append(await session.send_request(request))
+                except Exception as exc:
+                    errors.append(exc)
+        for item, error in zip(items, errors):
             if hasattr(session, 'request_sequence'):
                 for waiter in self.waiters:
-                    if waiter.get('request') is request:
-                        waiter['sequence'] = session.request_sequence(request)
+                    if waiter.get('request') is item.request:
+                        waiter['sequence'] = session.request_sequence(item.request)
+            if item.sent.done():
+                continue
+            if error is None:
+                item.sent.set_result(None)
+            else:
+                item.sent.set_exception(error)
+                item.sent.exception()
 
     async def exchange(self, role, request, accept, done=lambda rows: True):
         await self.connect(role)
@@ -450,7 +592,7 @@ class Client:
             self.pending_requests.add(request_id)
         try:
             await self.send(role, request)
-            rows = await asyncio.wait_for(future, self.timeout)
+            rows = await self.answer(waiter)
             if mutates:
                 self.pending_requests.discard(request_id)
             return rows
@@ -469,6 +611,17 @@ class Client:
                 # A session can fail while this request is still rate queued;
                 # send() then raises before the failed future is awaited.
                 future.exception()
+
+    async def answer(self, waiter):
+        """The waiter's rows. The timeout is for silence: an answer of many
+        messages may take longer than it while they keep arriving."""
+        while True:
+            received = len(waiter['rows'])
+            done, _ = await asyncio.wait({waiter['future']}, timeout=self.timeout)
+            if done:
+                return waiter['future'].result()
+            if len(waiter['rows']) == received:
+                raise asyncio.TimeoutError
 
     async def metadata(self, refresh=False):
         if self.markets and not refresh:
@@ -572,7 +725,10 @@ class Client:
             request = spot(m.mass_status(symbol=args.symbol, side=args.side, order_type_filter=FILTERS[args.type], market_id=market.market_id if market else None), m)
             rows = await self.exchange('DC', request, lambda msg: top(msg, 35) == '8' and top(msg, 584) == request.get(584), lambda rows: top(rows[-1], 912) == 'Y')
             # Empty AF is an ExecType I report with OrdStatus 8, not a rejected order.
-            self.report(rows, 'DC')
+            turn = Turn()
+            for row in rows:
+                self.report([row], 'DC')
+                await turn.over()
             self.output.emit('orders', count=sum(top(row, 37) != 'NONE' for row in rows))
         elif command in ('snapshot', 'subscribe'):
             markets = await self.selection(args)

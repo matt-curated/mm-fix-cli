@@ -169,7 +169,7 @@ class ReconciliationTests(unittest.IsolatedAsyncioTestCase):
         async def command(args,op):
             op['phase']='sending';raise TimeoutError('No response')
         s.command=AsyncMock(side_effect=command)
-        op=dict(kind='order',job_id='job',payload=dict(symbol='btc_usdt',side='buy',quantity='2',price='100'))
+        op=dict(id='op',kind='order',job_id='job',payload=dict(symbol='btc_usdt',side='buy',quantity='2',price='100'))
         await s.perform(op)
         self.assertEqual(op['status'],'unknown')
         s.command.assert_awaited_once();s.refresh_orders.assert_not_awaited()

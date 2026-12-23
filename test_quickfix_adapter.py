@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -141,6 +142,22 @@ class QuickfixLifecycleTests(unittest.IsolatedAsyncioTestCase):
         session = make("DC", self.queue, self.journal)
         session.client._record("OUT", "35=2\x017=1\x0116=0\x01")
         self.assertEqual((await self.queue.get())[0], "ERROR")
+        await session.close()
+
+    async def test_valid_requests_share_a_commit_and_an_invalid_one_is_left_out(self):
+        from curated_fix import messages
+        make = create_session_factory(self.cfg, self.folder, self.folder / 'batch.sqlite3')
+        session = make('OE', self.queue, self.journal)
+        sent = []
+        session.client._logged_on.set()
+        session.client.send = sent.append
+        good = [messages.limit('btc_usdt', 'buy', '1', str(p)) for p in (98, 99)]
+        with patch.object(self.journal, 'record_all', wraps=self.journal.record_all) as record:
+            errors = await session.send_requests([good[0], messages.Request('V', ((262, 'x'),)), good[1]])
+        self.assertEqual([r.get(11) for r in sent], [r.get(11) for r in good])
+        self.assertEqual([type(e) for e in errors], [type(None), Halt, type(None)])
+        self.assertEqual(record.call_count, 1)
+        self.assertEqual(len(record.call_args.args[0]), 2)
         await session.close()
 
     async def test_native_ini_is_read_without_reusing_its_store(self):

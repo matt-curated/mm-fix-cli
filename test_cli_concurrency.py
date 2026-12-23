@@ -67,7 +67,7 @@ class ConcurrentClientTests(unittest.IsolatedAsyncioTestCase):
         self.client = c = Client.__new__(Client)
         c.cfg = {'connection': {'sender_comp_id': 'TEST'}, 'max_application_messages_per_second': 0}
         c.output, c.names = Capture(), SimpleNamespace(name=lambda tag: str(tag))
-        c.journal = SimpleNamespace(record=lambda *args: None, close=lambda: None)
+        c.journal = SimpleNamespace(record=lambda *args: None, record_all=lambda rows: None, close=lambda: None)
         c.journal_path = 'memory'
         c.queue, c.history = asyncio.Queue(), deque(maxlen=100)
         c.sessions, c.waiters, c.known_orders, c.pending_requests = {}, [], [], set()
@@ -225,6 +225,27 @@ class ConcurrentClientTests(unittest.IsolatedAsyncioTestCase):
         await self.reply('MD', **{'35': 'W', '262': 'md1'})
         self.assertEqual(len(await af1), 2)
         await md1
+
+    async def test_long_answer_outlasts_the_timeout_while_it_keeps_arriving(self):
+        self.client.timeout = .2
+        af, _ = self.exchange('af', 'AF', 'DC', done=lambda rows: top(rows[-1], 912) == 'Y')
+        await self.sessions['DC'].wait_sent(1)
+        for _ in range(5):
+            await asyncio.sleep(.1)
+            await self.reply('DC', **{'35': '8', '584': 'af', '912': 'N'})
+        await self.reply('DC', **{'35': '8', '584': 'af', '912': 'Y'})
+        self.assertEqual(len(await af), 6)
+
+    async def test_messages_that_arrived_together_share_a_commit_and_all_reach_the_answer(self):
+        commits = []
+        self.client.journal.record_all = lambda rows: commits.append(len(rows))
+        af, _ = self.exchange('af', 'AF', 'DC', done=lambda rows: top(rows[-1], 912) == 'Y')
+        await self.sessions['DC'].wait_sent(1)
+        for index in range(6000):
+            self.client.queue.put_nowait(('DC', Message([(35, '8'), (584, 'af'), (912, 'Y' if index == 5999 else 'N')])))
+        self.assertEqual(len(await af), 6000)
+        self.assertEqual(sum(commits), 6000)
+        self.assertLessEqual(len(commits), 6000 // 256 + 2)
 
     async def test_reject_terminates_fragment_collector_without_final_flag(self):
         af, _ = self.exchange('af', 'AF', 'DC', done=lambda rows: top(rows[-1], 912) == 'Y')

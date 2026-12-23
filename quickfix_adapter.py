@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from fix_codec import Message
-from fix_runtime import Halt, timestamp
+from fix_runtime import MAX_QUEUED_MESSAGES, Halt, timestamp
 
 LOG = logging.getLogger("curated-quickfix")
 DEFAULT_SDK = Path(__file__).resolve().parent / "upstream" / "examples" / "python"
@@ -305,7 +305,7 @@ def create_session_factory(cfg, config_dir, journal_path, *, cancel_on_disconnec
         def deliver(self, role, message):
             if self.closing:
                 return
-            if role != "ERROR" and self.queue.qsize() > 4096:
+            if role != "ERROR" and self.queue.qsize() > MAX_QUEUED_MESSAGES:
                 self.trip("application receive backlog")
                 return
             self.queue.put_nowait((role, message))
@@ -322,12 +322,19 @@ def create_session_factory(cfg, config_dir, journal_path, *, cancel_on_disconnec
 
         async def send_request(self, request):
             """Validated SDK requests for the diagnostic CLI; maker builders stay restricted."""
+            error, = await self.send_requests([request])
+            if error is not None:
+                raise error
+
+        async def send_requests(self, requests):
+            """Send several with one journal commit, durable before the first
+            is sent. Returns per request None, or why it was not sent."""
             # Also protect direct adapter users. QuickFIX continues to own its
             # sequence and admin frames; this lock covers application sends only.
             async with self.send_lock:
-                task = asyncio.create_task(self._send_request(request))
+                task = asyncio.create_task(self._send_requests(requests))
                 try:
-                    await asyncio.shield(task)
+                    return await asyncio.shield(task)
                 except asyncio.CancelledError:
                     # A cancelled to_thread await does not stop the native send.
                     # Keep the lock until its outcome is known locally.
@@ -338,7 +345,7 @@ def create_session_factory(cfg, config_dir, journal_path, *, cancel_on_disconnec
             with self.sent_lock:
                 return self.sent_sequences.get(request_identity(request))
 
-        async def _send_request(self, request):
+        def _checked(self, request):
             if self.closing or self.failed.is_set() or not self.client.logged_on:
                 raise Halt("send attempted on inactive QuickFIX session")
             allowed = {"OE": {"D", "E", "F", "G", "H", "AF", "q", "x", "1"},
@@ -348,8 +355,28 @@ def create_session_factory(cfg, config_dir, journal_path, *, cancel_on_disconnec
             request = refresh_transact_time(request)
             # Validate before recording/sending, in addition to QuickFIX's receive validation.
             self.client._dd.validate(to_quickfix(request, self.client._dd, base.sender_comp_id, "CURATED"))
-            self.journal.record("TX_INTENT", {"session": self.role, "fields": [(35, request.msg_type)] + list(request.fields)})
-            await asyncio.to_thread(self.client.send, request)
+            return request
+
+        async def _send_requests(self, requests):
+            errors, ready = [None] * len(requests), []
+            for index, request in enumerate(requests):
+                try:
+                    ready.append((index, self._checked(request)))
+                except Exception as exc:
+                    errors[index] = exc
+            if ready:
+                self.journal.record_all([("TX_INTENT", {"session": self.role,
+                    "fields": [(35, request.msg_type)] + list(request.fields)}) for _, request in ready])
+
+                def transmit():
+                    for index, request in ready:
+                        try:
+                            self.client.send(request)
+                        except Exception as exc:
+                            errors[index] = exc
+
+                await asyncio.to_thread(transmit)
+            return errors
 
         async def close(self):
             if self.closing:

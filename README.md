@@ -44,6 +44,17 @@ One server process accepts one account. Its state directory is bound to that acc
 
 `--state-dir` and `--port` select a different GUI state directory or local port. An existing configured installation remains supported through `./curated-gui --config /path/to/private/gui.json`; `--connect` connects its sessions at startup without starting a strategy.
 
+## ACK latency from the command line
+
+`ack_test.py` runs the depth maker on one market, prints the order ACK statistics of the Activity page, then stops it and cancels its orders. It starts and stops its own backend; no browser is needed.
+
+```sh
+.venv/bin/python ack_test.py --key-file /path/to/master.key        # preview, no order
+.venv/bin/python ack_test.py --key-file /path/to/master.key --go   # places orders on testnet
+```
+
+`--in-flight 1` shows one order's latency without queueing. Do not run it while the same account is signed in elsewhere.
+
 ## Optional CLI configuration
 
 The CLI uses a local JSON configuration and key file. Keep those outside the checkout. For example:

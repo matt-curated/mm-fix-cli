@@ -67,7 +67,7 @@ def make_service(balance='1000'):
     client.cfg = {'connection': {'sender_comp_id': 'TEST'}, 'max_application_messages_per_second': 0}
     client.names, client.m = NS(name=lambda tag: str(tag)), messages
     client.output = service.capture
-    client.journal = NS(record=lambda *args: None, close=lambda: None)
+    client.journal = NS(record=lambda *args: None, record_all=lambda rows: None, close=lambda: None)
     client.journal_path = 'memory'
     client.queue, client.history = asyncio.Queue(), deque(maxlen=1000)
     client.sessions, client.waiters, client.known_orders, client.aliases = {}, [], [], {}
