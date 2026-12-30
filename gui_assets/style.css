@@ -12,3 +12,54 @@
 .job-controls{display:flex;gap:8px;flex-wrap:wrap;margin-top:15px;padding-top:14px;border-top:1px solid var(--line)}.job-controls .secondary,.job-controls .danger{font-size:10px;padding:8px 10px}.job-control-help{font-size:10px;line-height:1.65;color:var(--muted);margin:9px 0 0}.order-view-note{font-size:10px;line-height:1.6;padding:10px 20px;margin:0;background:#f7faf8;color:#687d73;border-bottom:1px solid var(--line)}
 
 .job-controls .mass-cancel-button{border-color:#d9949e;background:#fff7f8}.mass-cancel-content{padding:0 22px 22px}.mass-cancel-scope{padding:14px;border:1px solid #ebc4ca;border-left:3px solid var(--red);border-radius:5px;background:#fff6f7;color:#813a47;font-size:12px;line-height:1.65}.mass-cancel-scope p{margin:7px 0 0}.mass-cancel-counts{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin:20px 0}.mass-cancel-counts span{display:block;font-size:10px;color:var(--muted)}.mass-cancel-counts strong{display:block;font:21px var(--mono);margin-top:7px}.mass-cancel-markets{display:flex;flex-wrap:wrap;gap:6px;max-height:160px;overflow:auto;padding:10px;border:1px solid var(--line);border-radius:5px}.mass-cancel-markets span{background:#f2f5f4;font:10px var(--mono);padding:5px 7px;border-radius:3px}.mass-cancel-status{font-size:11px;line-height:1.7;color:var(--muted);margin-top:18px}.mass-cancel-actions{display:flex;justify-content:flex-end;gap:10px;margin-top:16px}.mass-cancel-actions .danger{font-size:12px;padding:11px 14px}.job-controls{margin-top:4px}.job-controls button:disabled{cursor:not-allowed}@media(max-width:560px){.mass-cancel-counts{grid-template-columns:1fr 1fr}.mass-cancel-actions{flex-wrap:wrap}}
+
+/* Activity · run statistics and recent account history */
+.recent-acks{display:flex;align-items:baseline;gap:8px 20px;flex-wrap:wrap;padding:11px 20px;border-bottom:1px solid var(--line);font-size:11px;color:#556470}
+.recent-acks strong{margin-left:4px;font:500 12px var(--mono);color:var(--ink)}
+.recent-acks span:first-child{margin-right:auto}
+#page-activity #ack-panel{margin-bottom:12px}
+#page-activity .latency-note{margin:0 0 22px;color:#556470}
+
+#ack-panel{margin-bottom:22px;color:#556470;font-size:11px}
+#ack-panel h2{color:var(--ink)}
+#ack-panel .panel-head{flex-wrap:wrap}
+.ack-filters{display:flex;gap:10px;align-items:end;width:min(100%,710px);flex-wrap:wrap}
+.ack-filters label{margin:0;min-width:0}
+.ack-filters label:first-child{flex:1 1 210px}
+.ack-filters select{display:block;font-weight:400}
+#ack-panel select{margin-top:5px;padding:6px;width:100%;max-width:none}
+#ack-job{min-width:0;text-overflow:ellipsis}
+#ack-refresh{min-height:31px;font-size:11px}
+#ack-status,#ack-jobs-error{padding:12px 20px;margin:0;background:#f8fafb}
+#ack-jobs-error{color:var(--red)}
+#ack-breakdown{display:flex;gap:8px 20px;align-items:baseline;flex-wrap:wrap;padding:11px 20px;background:#fafbfc;border-bottom:1px solid var(--line)}
+#ack-breakdown strong{margin-left:4px;font:600 13px var(--mono)}
+#ack-accepted{color:var(--accent)}
+#ack-rejected{color:#a53c4b}
+#ack-charts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1px;background:var(--line)}
+.ack-card{background:white;min-width:0;padding:17px 19px 13px;--series:var(--green)}
+.ack-card:nth-child(2){--series:#3871a6}
+.ack-card:nth-child(3){--series:#ab6127}
+.ack-card:nth-child(4){--series:#6858a0}
+.ack-card h3{display:flex;align-items:center;gap:7px;margin:0;font-size:11px;font-weight:550}
+.ack-card h3::before{content:'';width:8px;height:8px;border-radius:2px;background:var(--series)}
+.ack-card strong{display:block;color:var(--ink);font:500 21px var(--mono);margin:6px 0 16px;letter-spacing:-.5px}
+.ack-plot{position:relative;margin-left:46px;background:linear-gradient(to bottom,#edf0f2 1px,transparent 1px) 0 0/100% 50%;border-bottom:1px solid var(--line);font:10px var(--mono)}
+.ack-plot canvas{width:100%;height:125px;display:block;cursor:crosshair;color:var(--series)}
+.ack-plot canvas:focus-visible{outline:2px solid #5aa99a;outline-offset:2px}
+.ack-scale{position:absolute;right:100%;padding-right:8px;display:flex;flex-direction:column;justify-content:space-between;top:-5px;bottom:-5px;text-align:right;pointer-events:none}
+.ack-plot i{position:absolute;top:0;bottom:0;border-left:1px dashed #5b6b75;pointer-events:none}
+.ack-axis{display:flex;justify-content:space-between;margin:9px 0 0 46px;font:10px var(--mono)}
+.ack-foot{border-top:1px solid var(--line);padding:12px 20px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px 20px;line-height:1.5}
+#ack-readout{font-variant-numeric:tabular-nums;color:var(--ink)}
+@media(max-width:1120px){#ack-charts{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:1120px){.ack-filters{width:100%}.ack-filters label{flex-grow:1}}
+@media(max-width:760px){.ack-filters label:first-child{flex-basis:100%}}
+@media(max-width:560px){#ack-charts{grid-template-columns:minmax(0,1fr)}.ack-filters label{flex-basis:42%}.ack-card{padding:14px}.ack-plot canvas{height:80px}.ack-foot,#ack-status,#ack-breakdown{padding:10px 14px}#ack-breakdown span:first-child{flex-basis:100%}}
+/* Resolve the server mode before showing any controls. */
+body.booting>:not(header):not(#toast),body.booting header>:not(.brand){display:none}
+.ack-viewer main{margin-top:30px}
+.ack-viewer header{flex-wrap:nowrap;padding-bottom:12px}
+.ack-viewer .badge{font-size:11px;color:var(--accent);background:var(--green-bg)}
+.ack-viewer .ack-plot canvas{height:clamp(140px,23vh,230px)}
+@media(min-width:561px){.ack-viewer #ack-charts{grid-template-columns:repeat(2,minmax(0,1fr))}}

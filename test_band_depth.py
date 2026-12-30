@@ -113,11 +113,44 @@ class PriceTests(unittest.TestCase):
         p.data['btc_usdt']['received_monotonic']-=21
         with self.assertRaisesRegex(ValueError,'older'):p.get('btc_usdt')
         p.store('btc_usdt',100,now);p.errors['btc_usdt']='Feed unavailable'
-        with self.assertRaisesRegex(ValueError,'unavailable'):p.get('btc_usdt')
+        self.assertEqual(p.get('btc_usdt'),100)
+        self.assertEqual(p.row('btc_usdt')['refresh_error'],'Feed unavailable')
+        self.assertIn('latest refresh failed',p.row('btc_usdt')['reason'])
+        p.data['btc_usdt']['received_monotonic']-=21
+        with self.assertRaisesRegex(ValueError,'older'):p.get('btc_usdt')
         p.store('eur_usd','1.1',now,published_epoch=now-25)
         self.assertEqual(p.row('eur_usd')['status'],'stale')
         p.store('eur_usd','1.1',now,published_epoch=now+20)
         self.assertFalse(p.row('eur_usd')['eligible'])
+
+    def test_failed_refresh_preserves_fx_quote_only_within_original_timestamps(self):
+        p=ExternalPrices();now=time.time()
+        p.store('eur_jpy','173',now,published_epoch=now-10)
+        received=p.data['eur_jpy']['received_monotonic']
+        p.errors['eur_jpy']='Request timed out'
+        self.assertEqual(p.get('eur_jpy'),D('173'))
+        self.assertEqual(p.data['eur_jpy']['received_monotonic'],received)
+        p.data['eur_jpy']['published_epoch']=now-21
+        self.assertFalse(p.row('eur_jpy')['eligible'])
+        p.store('eur_jpy','173.01',now,published_epoch=now)
+        self.assertEqual(p.get('eur_jpy'),D('173.01'))
+        self.assertNotIn('refresh_error',p.row('eur_jpy'))
+        self.assertEqual(p.row('eur_jpy')['reason'],'')
+
+    def test_failed_first_fetch_does_not_invent_a_quote(self):
+        p=ExternalPrices();p.errors['eur_jpy']='Request timed out'
+        row=p.row('eur_jpy')
+        self.assertFalse(row['eligible'])
+        self.assertEqual(row['reason'],'Request timed out')
+        self.assertNotIn('price',row)
+
+    def test_failed_daily_fetch_preserves_opt_in_and_expiry(self):
+        p=ExternalPrices();p.store('eur_cny','7.8',time.time(),asof_date=datetime.now(timezone.utc).date().isoformat())
+        p.errors['eur_cny']='Request timed out'
+        self.assertFalse(p.row('eur_cny')['eligible'])
+        self.assertEqual(p.get('eur_cny',True),D('7.8'))
+        p.data['eur_cny']['received_monotonic']-=7201
+        self.assertFalse(p.row('eur_cny',True)['eligible'])
 
     def test_swissquote_uses_fresh_provider_timestamp_and_exact_mid(self):
         now=time.time()
@@ -183,6 +216,47 @@ class MakerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(p.row('btc_usdt')['eligible'])
         self.assertTrue(p.row('eth_usdt')['eligible'])
 
+    async def test_binance_fetch_failure_keeps_fresh_cache_but_halt_invalidates_it(self):
+        p=ExternalPrices(catalog=[{'symbol':'btc_usdt'}]);now=time.time()
+        p.store('btc_usdt',100,now)
+        for error in (TimeoutError(),asyncio.TimeoutError()):
+            p.json_get=AsyncMock(side_effect=error)
+            await p.binance(None)
+            self.assertEqual(p.get('btc_usdt'),D(100))
+        instrument={'symbol':'BTCUSDT','baseAsset':'BTC','quoteAsset':'USDT','status':'HALT'}
+        quote={'symbol':'BTCUSDT','bidPrice':'100','askPrice':'100.01','bidQty':'1','askQty':'1'}
+        p.json_get=AsyncMock(side_effect=[{'symbols':[instrument]},[quote]])
+        await p.binance(None)
+        self.assertFalse(p.row('btc_usdt')['eligible'])
+        p.json_get=AsyncMock(side_effect=TimeoutError())
+        await p.binance(None)
+        self.assertFalse(p.row('btc_usdt')['eligible'])
+        p.instruments['BTCUSDT']['status']='TRADING'
+        p.json_get=AsyncMock(return_value=[quote])
+        await p.binance(None)
+        self.assertEqual(p.get('btc_usdt'),D('100.005'))
+        self.assertNotIn('refresh_error',p.row('btc_usdt'))
+
+    async def test_binance_halt_takes_effect_before_ticker_timeout(self):
+        p=ExternalPrices(catalog=[{'symbol':'btc_usdt'}]);p.store('btc_usdt',100,time.time())
+        metadata={'symbols':[{'symbol':'BTCUSDT','baseAsset':'BTC','quoteAsset':'USDT','status':'HALT'}]}
+        p.json_get=AsyncMock(side_effect=[metadata,TimeoutError()])
+        await p.binance(None)
+        self.assertFalse(p.row('btc_usdt')['eligible'])
+        self.assertIn('trading halted',p.row('btc_usdt')['reason'])
+
+    async def test_binance_invalid_numbers_disable_only_affected_pair(self):
+        for bad_price in ('invalid','NaN',None):
+            with self.subTest(price=bad_price):
+                p=ExternalPrices(catalog=[{'symbol':'btc_usdt'},{'symbol':'eth_usdt'}])
+                p.store('btc_usdt',100,time.time())
+                metadata={'symbols':[{'symbol':s,'baseAsset':b,'quoteAsset':'USDT','status':'TRADING'} for s,b in [('BTCUSDT','BTC'),('ETHUSDT','ETH')]]}
+                quotes=[{'symbol':s,'bidPrice':b,'askPrice':'100.01','bidQty':'1','askQty':'1'} for s,b in [('BTCUSDT',bad_price),('ETHUSDT','100')]]
+                p.json_get=AsyncMock(side_effect=[metadata,quotes])
+                await p.binance(None)
+                self.assertFalse(p.row('btc_usdt')['eligible'])
+                self.assertTrue(p.row('eth_usdt')['eligible'])
+
     async def test_dense_reprice_retains_existing_valid_order(self):
         from dense_grid import build_grid
         m=market(tick='.01',lot='.01')
@@ -194,17 +268,22 @@ class MakerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(original.count,4)
         self.assertEqual(shifted.count,4)
 
-    async def test_watchdog_cleans_up_when_external_feed_fails(self):
+    async def test_watchdog_retains_orders_through_feed_failure_and_recovery(self):
         p=validate_settings({'symbols':['btc_usdt']});job={'id':'job','settings':p}
         stop=asyncio.Event()
-        s=NS(stop_events={'job':stop},orders={},open_orders=lambda owner:[{'symbol':'btc_usdt'}],
-             prices=NS(get=Mock(side_effect=ValueError('Stale external price'))),save=Mock(),log=Mock())
+        existing={'symbol':'btc_usdt','status':'0','leaves':'1','order_id':'existing'}
+        s=NS(stop_events={'job':stop},orders={'existing':existing},open_orders=lambda owner:[existing],
+             prices=NS(get=Mock(side_effect=[ValueError('Stale external price'),ValueError('Stale external price'),D(100)])),save=Mock(),log=Mock())
         context=Context(s,job)
-        async def cleanup(*args):stop.set()
-        with patch('gui_strategies.cleanup',side_effect=cleanup) as cancel:
+        async def next_cycle(*args):
+            if s.prices.get.call_count==3:stop.set()
+        with patch('gui_strategies.cleanup',new_callable=AsyncMock) as cancel, patch.object(context,'sleep',side_effect=next_cycle):
             await context.price_watchdog(p,{'btc_usdt':asyncio.Lock()})
-        cancel.assert_awaited_once_with(s,job,'btc_usdt')
-        self.assertEqual(job['status'],'waiting')
+        cancel.assert_not_awaited()
+        self.assertEqual(s.orders['existing']['status'],'0')
+        self.assertEqual(s.log.call_count,2)
+        self.assertIn('existing orders retained',s.log.call_args_list[0].args[1])
+        self.assertIn('reference recovered',s.log.call_args_list[1].args[1])
 
 
 if __name__=='__main__':unittest.main()

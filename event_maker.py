@@ -1,16 +1,18 @@
 """Fair, event-driven reconciliation of compact native-tick price grids.
 
-Each turn launches at most one mutation into a bounded in-flight window.
-No turn waits for its ACK before another tick can be submitted. OE fills/cancels wake their market
+Each turn selects one mutation. By default the FIX writer can take the next
+batch while all preceding ACKs are still outstanding. OE fills/cancels wake their market
 ahead of initial grid construction; no market waits for a full catalog sweep.
 The existing FIX limiter and correlated acknowledgements remain authoritative.
 """
 import asyncio
-from collections import deque
+from collections import Counter, deque
+import heapq
 import time
 
 from dense_grid import build_grid
 from fix_runtime import BPS, ceil, dec, fmt
+from gui_core import WritePipeline
 
 
 class EventMaker:
@@ -21,7 +23,7 @@ class EventMaker:
         self.symbols = list(settings['symbols'])
         self.queue = deque(self.symbols)
         self.states = {symbol:dict(plan=None, iterator=None, key=None, retry_at=0, exhausted=False,
-                                   status='queued', reason='Waiting for first quote', reference=None,
+                                   status='queued', reason='Waiting for first quote', reference=None, reference_wait=False,
                                    frontiers={}, outer_iterator=None, outer_exhausted=False, use_outer=True,
                                    invalid_orders=deque(), invalid_refresh=False,
                                    crossing_frontiers={}, guarded_plan=None,
@@ -38,11 +40,14 @@ class EventMaker:
         self.priority_burst = 0
         self.total_desired = 0
         self.risk_cancels = set()
-        self.max_in_flight = int(settings.get('max_in_flight', 32))
-        if self.max_in_flight < 1:
-            raise ValueError('max_in_flight must be positive')
+        self.max_in_flight = int(settings.get('max_in_flight', 0))
+        if self.max_in_flight < 0:
+            raise ValueError('max_in_flight must be nonnegative')
+        self.writer = WritePipeline(self.s)
         self.in_flight = {}
+        self.by_market = Counter()
         self.pending_quantities = {}
+        self.pending_levels = {}
         self.pending_cancels = set()
         self.deferred_dirty = {}
         self.fatal_error = None
@@ -78,11 +83,32 @@ class EventMaker:
         return None
 
     def pending_prices(self, symbol):
-        bids = [price for (market, side, price), quantity in self.pending_quantities.items()
-                if market==symbol and side=='buy' and quantity>0]
-        asks = [price for (market, side, price), quantity in self.pending_quantities.items()
-                if market==symbol and side=='sell' and quantity>0]
-        return max(bids) if bids else None, min(asks) if asks else None
+        def best(side):
+            levels = self.pending_levels.get((symbol, side))
+            if not levels:return None
+            heap, live = levels
+            while heap and heap[0] not in live:
+                heapq.heappop(heap)
+            if heap:return -heap[0] if side=='buy' else heap[0]
+        return best('buy'), best('sell')
+
+    def pending_level(self, key, add):
+        symbol, side, price = key
+        level = -price if side=='buy' else price
+        heap, live = self.pending_levels.setdefault((symbol, side), ([], set()))
+        if add:
+            live.add(level)
+            heapq.heappush(heap, level)
+        else:
+            live.discard(level)
+            if not live:
+                del self.pending_levels[symbol, side]
+            elif len(heap) > 2 * len(live):
+                heap[:] = live
+                heapq.heapify(heap)
+
+    def can_submit(self):
+        return self.writer.ready.is_set() and (not self.max_in_flight or len(self.in_flight) < self.max_in_flight)
 
     def crosses_own(self, symbol, side, price, pending=None):
         check = getattr(self.s, 'crossing_own_order', None)
@@ -150,11 +176,27 @@ class EventMaker:
         self.states[symbol].update(status=status, reason=reason)
         self.job['market_states'][symbol] = dict(status=status, reason=reason)
 
-    def review(self):
+    def wait_for_reference(self, symbol, exc):
+        state = self.states[symbol]
+        first_wait = not state['reference_wait']
+        # No valid desired grid means there is no basis for declaring an
+        # acknowledged order obsolete. Retain it, and discard cancellations
+        # queued under the previous grid until a fresh plan can be calculated.
+        state.update(key=None, plan=None, iterator=None, outer_iterator=None,
+                     exhausted=True, outer_exhausted=True, invalid_refresh=False, reference_wait=True)
+        state['invalid_orders'].clear()
+        self.risk_cancels.discard(symbol)
+        self.s.grid_plans[self.job['id']].pop(symbol, None)
+        self.publish(symbol, 'reference_unavailable', str(exc))
+        if first_wait:
+            self.context.log(symbol + ': reference unavailable; retaining existing orders and waiting: ' + str(exc), 'warning')
+
+    def review(self, only=None):
         from gui_strategies import reference_for, grid_reason
-        for symbol in self.symbols:
+        for symbol in (self.symbols if only is None else (only,)):
             state = self.states[symbol]
             changed = state['invalid_refresh']
+            recovering_reference = state['reference_wait']
             try:
                 market = self.s.fix.markets[symbol]
                 ref, bid, ask = reference_for(self.s, market, self.settings, self.job['id'])
@@ -170,20 +212,22 @@ class EventMaker:
                     self.reset_scan(state)
                     self.publish(symbol, 'replenishing', grid_reason(state['plan']))
             except Exception as exc:
-                changed = changed or state['plan'] is not None or state['status']=='queued'
-                state.update(key=None, plan=None, iterator=None, exhausted=True)
-                self.s.grid_plans[self.job['id']].pop(symbol, None)
-                self.publish(symbol, 'reference_unavailable', str(exc))
+                self.wait_for_reference(symbol, exc)
+                continue
+            state['reference_wait'] = False
             if changed:
                 plan = state['plan']
                 state['invalid_orders'] = deque(order['order_id'] for order in self.owned(symbol)
-                    if plan is None or plan.quote_at('buy' if order['side']=='1' else 'sell', dec(order['price'])) is None)
+                    if plan.quote_at('buy' if order['side']=='1' else 'sell', dec(order['price'])) is None)
                 state['invalid_refresh'] = False
                 if state['invalid_orders']:self.risk_cancels.add(symbol)
                 else:self.risk_cancels.discard(symbol)
+            if recovering_reference:
+                self.context.log(symbol + ': reference recovered at ' + fmt(ref) + '; '
+                    + str(len(state['invalid_orders'])) + ' obsolete-price orders queued for repricing')
         self.total_desired = sum(v['plan'].count for v in self.states.values() if v['plan'])
         self.job['grid_order_count'] = self.total_desired
-        self.last_review = time.monotonic()
+        if only is None:self.last_review = time.monotonic()
 
     def choose_market(self):
         eligible = {symbol for symbol in self.risk_cancels if time.monotonic()>=self.states[symbol]['retry_at']
@@ -261,21 +305,23 @@ class EventMaker:
         return True
 
     def launch(self, kind, payload, symbol, allow_paused=False):
-        if self.context.stop.is_set() or getattr(self.s, '_recovering', False) or len(self.in_flight) >= self.max_in_flight:
+        if self.context.stop.is_set() or getattr(self.s, '_recovering', False) or not self.can_submit():
             return False
         if self.job.get('mass_cancel_in_progress') or self.pause.is_set() and not allow_paused:
             return False
         key = None
         if kind == 'order':
             key = symbol, payload['side'], dec(payload['price'])
+            if key not in self.pending_quantities:self.pending_level(key, True)
             self.pending_quantities[key] = self.pending_quantities.get(key, dec(0))+dec(payload['quantity'])
         else:
             if payload['order_id'] in self.pending_cancels:
                 return False
             self.pending_cancels.add(payload['order_id'])
         mutation = dict(kind=kind, payload=dict(payload), symbol=symbol, key=key)
-        task = asyncio.create_task(self.complete(mutation))
+        task = self.writer.start(self.complete(mutation))
         self.in_flight[task] = mutation
+        self.by_market[symbol] += 1
         self.job['in_flight_count'] = len(self.in_flight)
         self.job['peak_in_flight'] = max(self.job.get('peak_in_flight', 0), len(self.in_flight))
         return True
@@ -287,6 +333,24 @@ class EventMaker:
         try:
             if kind == 'order' and (self.pause.is_set() or self.context.stop.is_set()):
                 raise ValueError('Quoting paused or stopped before launching this order')
+            if kind == 'cancel' and payload.get('cancel_reason') == 'reprice':
+                from gui_strategies import reference_for
+                try:
+                    market = self.s.fix.markets[symbol]
+                    current_key = reference_for(self.s, market, self.settings, self.job['id'])
+                except Exception as exc:
+                    self.wait_for_reference(symbol, exc)
+                    return
+                # Another task can update the feed/book between scheduling
+                # this cancel and executing it. Replan before cancelling under
+                # a changed or unavailable reference; user controls bypass it.
+                if state['plan'] is None or current_key != state['key']:
+                    state.update(key=None, invalid_refresh=True)
+                    return
+                order = self.active_order(payload['order_id'])
+                if order is None or state['plan'].quote_at(
+                        'buy' if order['side']=='1' else 'sell', dec(order['price'])) is not None:
+                    return
             await self.execute(kind, payload)
             if kind == 'order':
                 frontier = state['frontiers'].get(payload['side'])
@@ -325,6 +389,7 @@ class EventMaker:
                 if remaining > 0:self.pending_quantities[key] = remaining
                 else:
                     self.pending_quantities.pop(key, None)
+                    self.pending_level(key, False)
                     # A fill may have reached OE state while its submission
                     # still occupied this window. Preserve its exact tick for
                     # immediate repair once temporary pending coverage clears.
@@ -335,6 +400,7 @@ class EventMaker:
             else:
                 self.pending_cancels.discard(payload['order_id'])
             self.in_flight.pop(asyncio.current_task(), None)
+            self.by_market[symbol] -= 1
             self.job['in_flight_count'] = len(self.in_flight)
             self.job['cycles'] = self.job.get('cycles', 0)+1
             # An OE fill can arrive before its original ACK waiter finishes.
@@ -358,16 +424,21 @@ class EventMaker:
             await asyncio.gather(*(asyncio.shield(task) for task in unsettled), return_exceptions=True)
 
     def cancel_one(self, order, allow_paused=False):
-        return self.launch('cancel', {'order_id':order['order_id']}, order['symbol'], allow_paused)
+        payload = {'order_id':order['order_id']}
+        if not allow_paused:payload['cancel_reason'] = 'reprice'
+        return self.launch('cancel', payload, order['symbol'], allow_paused)
 
     async def market_turn(self, symbol, urgent=False):
         from gui_strategies import grid_reason
-        if self.pause.is_set() or self.context.stop.is_set() or len(self.in_flight) >= self.max_in_flight:
+        if self.pause.is_set() or self.context.stop.is_set() or not self.can_submit():
             return False
         state = self.states[symbol]
         if not self.market_available(symbol) or time.monotonic()<state['retry_at']:return False
-        if state['key'] is None or state['invalid_refresh']:self.review()
+        if state['invalid_refresh'] or (state['key'] is None and not state['reference_wait']):
+            self.review(symbol)
         plan = state['plan']
+        if plan is None:
+            return False
         # Remove only invalid prices. Do not cancel valid depth because a new
         # calculation asks for a slightly different quantity at the same tick.
         while state['invalid_orders']:
@@ -376,7 +447,7 @@ class EventMaker:
             if invalid and order_id not in self.pending_cancels:
                 return self.cancel_one(invalid)
         self.risk_cancels.discard(symbol)
-        if plan is None or not plan.count:
+        if not plan.count:
             return False
         market = self.s.fix.markets.get(symbol)
         if market is None:
@@ -423,7 +494,7 @@ class EventMaker:
             if state['exhausted'] and state['outer_exhausted'] and state['crossing_frontiers']:
                 self.publish(symbol, 'blocked', 'Waiting for opposite account orders to close; blocked native ticks remain queued for retry')
                 return False
-            if state['exhausted'] and state['outer_exhausted'] and not any(m['symbol']==symbol for m in self.in_flight.values()):
+            if state['exhausted'] and state['outer_exhausted'] and not self.by_market[symbol]:
                 self.publish(symbol, 'maintaining' if plan.all_targets_met and plan.full_coverage else 'partial', grid_reason(plan))
             return not (state['exhausted'] and state['outer_exhausted'])
         key = quote['side'], dec(quote['price'])
@@ -465,7 +536,7 @@ class EventMaker:
         if self.cancel.is_set():
             self.job.update(status='cancelling', message='Cancelling this script’s orders; quoting is paused')
             # Settle prior submissions before taking the cancellation inventory.
-            # Once only cancels remain, fill the same bounded window lazily.
+            # Stream the inventory as the local writer takes each batch.
             if any(m['kind']=='order' for m in self.in_flight.values()):
                 await self.drain()
             if self.context.stop.is_set():return True
@@ -476,9 +547,12 @@ class EventMaker:
                 return True
             if self.cancel_inventory is None:
                 self.cancel_inventory = deque(order['order_id'] for order in self.owned())
-            while self.cancel_inventory and len(self.in_flight) < self.max_in_flight:
+            while self.cancel_inventory and self.can_submit():
                 order = self.active_order(self.cancel_inventory.popleft())
                 if order:self.cancel_one(order, allow_paused=True)
+                if not getattr(self.s.fix, 'write_batch', None):
+                    await asyncio.sleep(0)
+                    if self.context.stop.is_set():return True
             if self.in_flight:
                 await self.wait(.5)
                 return True
@@ -500,6 +574,8 @@ class EventMaker:
 
     async def wait(self, timeout):
         tasks = [asyncio.create_task(self.wakeup.wait()), asyncio.create_task(self.context.stop.wait())]
+        if not self.writer.ready.is_set():
+            tasks.append(asyncio.create_task(self.writer.ready.wait()))
         try:
             await asyncio.wait(tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
         finally:
@@ -522,12 +598,17 @@ class EventMaker:
                     if not self.last_review or woken or time.monotonic()-self.last_review >= self.settings['refresh_seconds']:
                         self.review()
                     acted = False
-                    if len(self.in_flight) < self.max_in_flight:
+                    while self.can_submit():
+                        before = len(self.in_flight)
                         for _ in self.symbols:
                             symbol, urgent = self.choose_market()
                             if await self.market_turn(symbol, urgent):
                                 acted = True
                                 break
+                        # A turn may only advance a long grid scan. Yield to OE
+                        # instead of scanning an entire covered grid at once.
+                        if len(self.in_flight) == before or not getattr(self.s.fix, 'write_batch', None):
+                            break
                     if self.last_telemetry is None or time.monotonic()-self.last_telemetry >= .5:
                         update_depth(self.s, self.job)
                         if not self.pause.is_set():

@@ -1,6 +1,8 @@
 """A reconciliation of thousands of open orders shares the loop with quoting."""
 import asyncio
+import time
 import unittest
+from unittest.mock import patch
 
 import cli
 from fix_codec import Message
@@ -51,13 +53,25 @@ class ReconcileSlicesTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.service.open_order_count(), self.count - 1)
 
     async def test_other_tasks_run_between_slices(self):
-        refresh = asyncio.create_task(self.service.refresh_orders())
-        turns = 0
-        while not refresh.done():
-            await asyncio.sleep(0)
-            turns += 1
-        await refresh
-        self.assertGreater(turns, self.count * 0.00005 / cli.SLICE_SECONDS)
+        # Simulate work per delivered DC report. Faster CPUs must not fail
+        # merely for processing 1,500 reports in fewer wall-clock slices.
+        delivered, observations = 0, set()
+        receive = self.client.receive
+
+        def measured(role, msg):
+            nonlocal delivered
+            receive(role, msg)
+            if role == 'DC':delivered += 1
+
+        with patch.object(self.client, 'receive', measured), patch.object(cli, 'time', wraps=time) as clock:
+            clock.monotonic.side_effect = lambda: delivered * 0.0001
+            refresh = asyncio.create_task(self.service.refresh_orders())
+            while not refresh.done():
+                await asyncio.sleep(0)
+                if 0 < delivered < self.count:observations.add(delivered)
+            await refresh
+        self.assertEqual(delivered, self.count)
+        self.assertGreater(len(observations), self.count * 0.00005 / cli.SLICE_SECONDS)
 
     async def test_unchanged_orders_are_neither_saved_nor_announced_and_changed_ones_are(self):
         self.service.store.saved.clear()

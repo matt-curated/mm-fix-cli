@@ -86,7 +86,7 @@ class ConcurrentClientTests(unittest.IsolatedAsyncioTestCase):
         await self.client.close()
 
     def exchange(self, identity, kind='D', role='OE', accept=None, done=lambda rows: True):
-        tag = {'D': 11, 'AF': 584, 'V': 262, 'H': 790, 'x': 320}[kind]
+        tag = {'D': 11, 'F': 11, 'G': 11, 'AF': 584, 'V': 262, 'H': 790, 'x': 320}[kind]
         request = Request(kind, ((tag, identity),))
         if accept is None:
             accept = lambda msg: top(msg, 35) == '8' and top(msg, tag) == identity
@@ -110,6 +110,81 @@ class ConcurrentClientTests(unittest.IsolatedAsyncioTestCase):
         await self.reply(**{'35': '8', '11': 'two', '150': '0'})
         await asyncio.gather(*tasks)
         self.assertFalse(self.client.pending_requests)
+
+    async def test_reversed_order_burst_visits_only_matching_waiters_and_clears_indexes(self):
+        self.client.timeout = 5
+        count, probes = 160, []
+        def start(i):
+            identity = 'request-' + str(i)
+            kind = ('D', 'F', 'G')[i % 3]
+            def accept(msg):
+                probes.append(identity)
+                return top(msg, 11) == identity and top(msg, 150) not in ('A', '6')
+            return self.exchange(identity, kind, accept=accept)[0]
+        tasks = [start(i) for i in range(count)]
+        await self.sessions['OE'].wait_sent(count)
+        self.assertTrue(all(not task.done() for task in tasks))
+        for i in reversed(range(count)):
+            identity = 'request-' + str(i)
+            for role, status in [('DC','0'), ('OE','A'), ('OE','0')]:
+                self.client.queue.put_nowait((role, Message([(35, '8'), (11, identity), (150, status)])))
+        results = await asyncio.gather(*tasks)
+        self.assertEqual(len(probes), 2 * count)
+        for i, rows in enumerate(results):
+            self.assertEqual([(top(row, 11), top(row, 150)) for row in rows], [('request-' + str(i), '0')])
+        self.assertFalse(self.client.waiters)
+        self.assertFalse(self.client.waiters.buckets)
+        self.assertFalse(self.client.pending_requests)
+
+    async def test_status_target_reject_is_ambiguous_until_sequence_identifies_one_query(self):
+        requests = [Request('H', ((790, identity), (11, 'original'))) for identity in ('first', 'second')]
+        def collect(request):
+            return self.client.exchange('DC', request, lambda msg: top(msg, 790) == request.get(790))
+        first, second = [asyncio.create_task(collect(request)) for request in requests]
+        self.tasks.extend([first, second])
+        wire = self.sessions['DC']
+        await wire.wait_sent(2)
+        await self.reply('DC', **{'35': 'j', '372': 'H', '379': 'original'})
+        self.assertEqual(self.client.output.rows[-1][0], 'unmatched-reject')
+        self.assertFalse(first.done())
+        self.assertFalse(second.done())
+        await self.reply('DC', **{'35': 'j', '372': 'H', '379': 'original',
+                                  '45': str(wire.request_sequence(requests[1]))})
+        self.assertEqual(top((await second)[0], 35), 'j')
+        self.assertFalse(first.done())
+        await self.reply('DC', **{'35': '8', '790': 'first'})
+        self.assertEqual(top((await first)[0], 790), 'first')
+        self.assertFalse(self.client.waiters.buckets)
+
+    async def test_list_cancel_by_orig_id_does_not_consume_other_order_or_leg_replies(self):
+        request = Request('F', ((11, 'cancel-list'), (41, 'list-a')))
+        def matches_list(msg):
+            return top(msg, 35) == 'N' and top(msg, 66) == 'list-a' and top(msg, 431) == '6'
+        cancel = asyncio.create_task(self.client.exchange('OE', request, matches_list))
+        self.tasks.append(cancel)
+        new, _ = self.exchange('leg')
+        await self.sessions['OE'].wait_sent(2)
+        for list_id in ('list-b', 'list-a'):
+            await self.reply(**{'35':'N','66':list_id,'431':'6','73':'1','11':'leg','39':'4'})
+        self.assertEqual(top((await cancel)[0], 66), 'list-a')
+        self.assertFalse(new.done())
+        await self.reply(**{'35':'8','11':'leg'})
+        await new
+        self.assertFalse(self.client.waiters.buckets)
+
+    async def test_sequence_only_reject_after_transmit_uses_role_and_preserves_other_requests(self):
+        first, _ = self.exchange('one')
+        second, request = self.exchange('two', 'F')
+        await self.sessions['OE'].wait_sent(2)
+        sequence = str(self.sessions['OE'].request_sequence(request))
+        await self.reply('DC', **{'35':'3','45':sequence})
+        self.assertEqual(self.client.output.rows[-1][0], 'unmatched-reject')
+        await self.reply('OE', **{'35':'3','45':sequence})
+        self.assertEqual(top((await second)[0], 35), '3')
+        self.assertFalse(first.done())
+        await self.reply('OE', **{'35':'8','11':'one'})
+        await first
+        self.assertFalse(self.client.waiters.buckets)
 
     async def test_business_reject_by_id_only_isolated_from_other_order(self):
         first, _ = self.exchange('one')
@@ -167,6 +242,7 @@ class ConcurrentClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.client.pending_requests, {'missing'})
         self.assertEqual(len(self.sessions['OE'].sent), 2)
         self.assertFalse(self.client.waiters)
+        self.assertFalse(self.client.waiters.buckets)
         retry, _ = self.exchange('missing')
         with self.assertRaisesRegex(CommandError, 'outcome is unresolved'):
             await retry
@@ -194,6 +270,7 @@ class ConcurrentClientTests(unittest.IsolatedAsyncioTestCase):
         results = await asyncio.gather(first, second, return_exceptions=True)
         self.assertTrue(all(isinstance(result, Halt) for result in results))
         self.assertEqual(self.client.pending_requests, {'one', 'two'})
+        self.assertFalse(self.client.waiters.buckets)
 
     async def test_simultaneous_connects_share_completed_logon(self):
         self.sessions['OE'].ready.clear()

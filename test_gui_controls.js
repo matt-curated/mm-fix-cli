@@ -7,7 +7,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, 'gui_assets/app.js'), 'utf8');
-const bootstrap = source.indexOf("document.querySelectorAll('[data-page]')");
+const bootstrap = source.indexOf("function bindTerminalControls(){");
 assert(bootstrap > 0, 'UI bootstrap boundary must exist');
 let replacements = 0, nextTimer = 0;
 const timers = new Map(), elements = new Map();
@@ -108,13 +108,31 @@ assert(!oldFocused.isConnected);
 assert.equal(document.activeElement, button('data-resume-job'));
 assert(document.activeElement.isConnected);
 
-// Ended maker controls stay discoverable; transition actions are locked, and
-// a read-only monitor never exposes maker mass-cancellation controls.
-for (const status of ['stopped', 'failed']) {
-  const html = run(`jobControls({id:'job',status:'${status}',settings:{script:'depth_maker',depth_model:'every_tick_bands_v2'}})`);
-  for (const action of ['pause-job','resume-job','mass-cancel-job','mass-restart-job','run-again-job']) assert(html.includes('data-' + action));
-  assert.equal((html.match(/disabled/g) || []).length, 4);
+// A live maker must not make an old card's market-wide Stop action available.
+const inactive = ['ended', 'stopped', 'failed', 'interrupted', 'cleanup_required'];
+const live = ['starting', 'running', 'waiting', 'paused'];
+context.mixedJobStatuses = [...inactive, ...live];
+run("state.jobs.push(...mixedJobStatuses.map(status=>({...state.jobs[0],id:status,status})));renderJobs()");
+const controls = element('jobs-list').querySelectorAll('button');
+const control = (id, action) => controls.find(b => b.getAttribute('data-' + action) === id);
+for (const status of inactive) {
+  for (const action of ['stop-job','mass-cancel-job','pause-job','resume-job','cancel-job-orders']) {
+    assert(!control(status,action), status + ' should hide ' + action);
+  }
+  for (const action of ['mass-restart-job','run-again-job']) {
+    assert.equal(control(status,action)?.disabled, false, status + ' should allow ' + action);
+  }
+  assert.equal(!!control(status,'cleanup-job'), ['interrupted','cleanup_required'].includes(status));
 }
+for (const status of live) {
+  for (const action of ['stop-job','mass-cancel-job','mass-restart-job','cancel-job-orders']) {
+    assert.equal(control(status,action)?.disabled, false, status + ' should allow ' + action);
+  }
+  assert.equal(control(status,'pause-job')?.disabled, status === 'paused');
+  assert.equal(control(status,'resume-job')?.disabled, status !== 'paused');
+}
+run('state.jobs.splice(1);renderJobs()');
+// Transition actions are locked, and a monitor has no maker mass cancellation.
 for (const status of ['pausing','cancelling','mass_cancelling','stopping']) {
   const html = run(`jobControls({id:'job',status:'${status}',settings:{script:'depth_maker',depth_model:'every_tick_bands_v2'}})`);
   assert.equal((html.match(/disabled/g) || []).length, 6);
@@ -148,6 +166,22 @@ assert(activity.includes('data-reconcile="unknown"'));
 
 // In-flight flow control persists independently from total resting orders.
 const pageSource = fs.readFileSync(path.join(__dirname, 'gui_assets/index.html'), 'utf8');
+// During a rolling update the old process may serve the new assets from disk.
+run('configureMakerWindow({})');
+assert.equal(element('max-in-flight').min, '1');
+assert.equal(run('settings().max_in_flight'), 32);
+assert(element('in-flight-hint').textContent.includes('Restart the updated server'));
+assert(run("loadSettings({script:'depth_maker',reference_mode:'external',bands:[],symbols:['aaa_usdt'],max_in_flight:96})"));
+assert.equal(run('settings().max_in_flight'), 96);
+assert(run("loadSettings({script:'depth_maker',reference_mode:'external',bands:[],symbols:['aaa_usdt']})"));
+assert.equal(run('settings().max_in_flight'), 32);
+assert(run("jobRequestStats({settings:{script:'depth_maker'},in_flight_count:3})").includes('<strong>3 / 32</strong>'));
+assert(run("previewSendPolicy({application_messages_per_second:0})").includes('up to 32 requests'));
+run('configureMakerWindow({uncapped_maker:true})');
+assert.equal(element('max-in-flight').min, '0');
+assert.equal(run('settings().max_in_flight'), 0);
+assert(element('in-flight-hint').textContent.includes('0 removes the local limit'));
+assert(run("previewSendPolicy({application_messages_per_second:0})").includes('No local limits on send rate or requests awaiting responses'));
 for (const field of ['fill-limit', 'run-duration', 'max-move']) {
   assert(!pageSource.includes('id="' + field + '"'), 'Automatic stop thresholds must not appear in the form');
 }
@@ -162,17 +196,26 @@ for (const legacyLimit of [0, 100, 'invalid']) {
 }
 const inFlightInput = pageSource.match(/<input\b[^>]*id="max-in-flight"[^>]*>/)?.[0];
 assert(inFlightInput, 'Concurrency setting is visible');
-assert(inFlightInput.includes('value="32"'));
-assert(inFlightInput.includes('min="1"'));
+assert(inFlightInput.includes('value="0"'));
+assert(inFlightInput.includes('min="0"'));
 assert(inFlightInput.includes('step="1"'));
 assert(!/\bmax=/.test(inFlightInput), 'There must be no hidden local concurrency ceiling');
 assert(run("loadSettings({script:'depth_maker',reference_mode:'external',bands:[],symbols:['aaa_usdt'],max_in_flight:128})"));
 assert.equal(run('settings().max_in_flight'), 128);
 assert(run("loadSettings({script:'depth_maker',reference_mode:'external',bands:[],symbols:['aaa_usdt'],max_open_orders:2})"));
-assert.equal(run('settings().max_in_flight'), 32, 'Old profiles receive the default instead of retaining another profile\'s window');
+assert.equal(run('settings().max_in_flight'), 0, 'Missing settings clear the preceding profile’s positive window');
 assert(!run("'max_open_orders' in settings()"), 'Legacy open-order caps are ignored');
 element('max-in-flight').value = '1000000';
 assert.equal(run('settings().max_in_flight'), 1000000);
+assert(run("loadSettings({script:'depth_maker',reference_mode:'external',bands:[],symbols:['aaa_usdt'],max_in_flight:0})"));
+assert.equal(run('settings().max_in_flight'), 0, 'Explicitly uncapped profiles restore zero');
+for (const setting of ['', ',max_in_flight:0']) {
+  const stats = run(`jobRequestStats({settings:{script:'depth_maker'${setting}},in_flight_count:75,peak_in_flight:91})`);
+  assert(stats.includes('IN FLIGHT · NO LOCAL CAP'));
+  assert(stats.includes('<strong>75</strong>'));
+  assert(stats.includes('<strong>91</strong>'));
+  assert(!stats.includes(' / 0'));
+}
 const requestStats = run("jobRequestStats({settings:{script:'depth_maker',max_in_flight:32},in_flight_count:7,peak_in_flight:21})");
 assert(requestStats.includes('<strong>7 / 32</strong>'));
 assert(requestStats.includes('<strong>21</strong>'));
@@ -186,6 +229,14 @@ assert(!run("marketDepthCard({status:'stopped'},'aaa_usdt',{quote_currency:'USDT
 
 // No pacing means no count/rate build-time estimate. Preview is informational:
 // temporarily unfunded or unavailable markets can wait in a continuous run.
+element('max-in-flight').value = '32';
+const uncapped = run("previewSendPolicy({max_in_flight:0,application_messages_per_second:0,estimated_build_seconds:250000})");
+assert(uncapped.includes('No local limits on send rate or requests awaiting responses. Venue rate limits still apply.'));
+assert(!uncapped.includes('Minimum initial placement time'));
+const paced = run("previewSendPolicy({max_in_flight:0,application_messages_per_second:4,estimated_build_seconds:250000})");
+assert(paced.includes('no local cap on requests awaiting responses'));
+assert(paced.includes('Minimum initial placement time'));
+assert(paced.includes('Venue rate limits still apply.'));
 run("renderDepthPreview({markets:[],ready_count:0,total_orders:1000000,max_in_flight:32,application_messages_per_second:0,estimated_build_seconds:250000,all_funded:true})");
 const preview = element('strategy-preview').innerHTML;
 assert(preview.includes('No local send-rate cap · up to 32 requests awaiting responses. Venue rate limits still apply.'));
@@ -248,7 +299,216 @@ async function testMassRestart() {
   context.confirmResult = {};
   await run('confirmMassCancel()');
   assert.equal(element('toast').textContent, 'Script stopped; mass cancellation completed in the reviewed markets.');
+
+  // The selected maker can finish while its stop confirmation is open.
+  context.requestLog.length = 0;
+  context.previewResult = {...context.previewResult,ticket:'stale-stop'};
+  await run("previewMassCancel('job')");
+  assert.equal(element('mass-cancel-dialog').open, true);
+  run("state.jobs.push({...state.jobs[0],id:'other',status:'waiting'});state.jobs[0].status='stopped';renderJobs()");
+  assert.equal(element('mass-cancel-dialog').open, false, 'Polling closes an obsolete stop confirmation');
+  assert.equal(run('massPreview'), null);
+  // If the status changes before the next render, confirmation must also check it.
+  await run("state.jobs[0].status='waiting';previewMassCancel('job')");
+  assert.equal(element('mass-cancel-dialog').open, true);
+  run("state.jobs[0].status='interrupted'");
+  await run('confirmMassCancel()');
+  assert.equal(context.requestLog.length, 2, 'Do not submit a stop ticket for a now-inactive run');
+  assert.equal(run('massPreview'), null);
+  assert.equal(element('mass-cancel-dialog').open, false);
+  context.requestLog.length = 0;
+  for (const status of inactive) {
+    context.endedStatus = status;
+    await run("state.jobs[0].status=endedStatus;previewMassCancel('job')");
+  }
+  assert.equal(context.requestLog.length, 0, 'A stale button cannot preview a stop for an inactive run');
+  const pendingStop=run("state.jobs[0].status='running';previewMassCancel('job')");
+  run("state.jobs[0].status='stopped'");
+  await pendingStop;
+  assert.equal(context.requestLog.length, 1);
+  assert.equal(run('massPreview'), null, 'Discard stop previews returned after the run ended');
+  assert.equal(element('mass-cancel-dialog').open, false);
+
+  // A separately requested restart still works on a historical card.
+  context.previewResult = {...context.previewResult,ticket:'restart-ended',after:'restart'};
+  context.confirmResult = {new_job_id:'restarted'};
+  await run("state.jobs[0].status='stopped';previewMassCancel('job','restart')");
+  await run('confirmMassCancel()');
+  assert.equal(context.requestLog.length, 3);
+  assert.equal(context.requestLog[1].payload.after, 'restart');
+  assert.equal(context.requestLog[2].payload.ticket, 'restart-ended');
+  assert.equal(element('log-job').value, 'restarted');
 }
-testControlOutcomes().then(testMassRestart).then(() => {
-  console.log('GUI regressions passed: stable controls, continuous runs, offline lifecycle, informational previews, scoped mass cancel/restart, and partial reconciliation.');
+async function testAckStats() {
+  // Both the charts and the operations table belong to Activity, even when
+  // the chart panel itself is a nested section.
+  const sections=[], panelPages=[], tablePages=[];
+  for (const [tag] of pageSource.matchAll(/<section\b[^>]*>|<\/section>|<tbody\b[^>]*>/g)) {
+    if (tag === '</section>') { sections.pop(); continue; }
+    const id = tag.match(/\bid="([^"]+)"/)?.[1] || '';
+    if (id === 'ack-panel') panelPages.push(sections.find(x=>x.startsWith('page-')));
+    if (id === 'activity-body') tablePages.push(sections.find(x=>x.startsWith('page-')));
+    if (tag.startsWith('<section')) sections.push(id);
+  }
+  assert.deepEqual(panelPages,['page-activity'],'Place the ACK panel only on Activity');
+  assert.deepEqual(tablePages,['page-activity'],'Keep the operations table in Activity');
+
+  // Keep ACK requests separate from /api/state polling, including during tab switches.
+  Object.assign(context,{URLSearchParams,AbortController,location:{},window:{addEventListener(){}},getComputedStyle:()=>({color:'#176c60'})});
+  const calls = [], draws = [], listeners = {};
+  document.querySelectorAll = () => [];
+  document.addEventListener = (type,callback) => { listeners[type] = callback; };
+  context.fetch = (url,opts) => new Promise(resolve => calls.push({url,opts,resolve}));
+  element('ack-scope').value='all';
+  element('ack-outcome').value='all';
+  element('ack-interval').value='auto';
+  element('ack-panel').hidden=true;
+  run("page='activity';setupAckPanel({});syncAckPanel()");
+  assert.equal(element('ack-panel').hidden,true);
+  assert.equal(calls.length,0,'Legacy servers have no stats endpoint');
+  run("page='trade';setupAckPanel({ack_stats:true});syncAckPanel()");
+  assert.equal(calls.length,0);
+  assert.equal((element('ack-charts').innerHTML.match(/<canvas /g)||[]).length,4);
+  for(const metric of ['mean_ms','median_ms','p95_ms','count']){
+    const canvas=element('ack-'+metric);
+    canvas.nextElementSibling={style:{}};
+    canvas.parentElement={firstElementChild:{},nextElementSibling:{}};
+    canvas.clientWidth=350;
+    canvas.clientHeight=100;
+    canvas.getContext=()=>({
+      scale(){},beginPath(){},stroke(){},fillText(){},
+      moveTo(x){draws.push([metric,'move',x]);},
+      lineTo(x){draws.push([metric,'line',x]);},
+      fillRect(x){draws.push([metric,'bar',x]);},
+    });
+  }
+  run("state.jobs=[{id:'monitor',settings:{script:'market_monitor'}}];navigate('activity')");
+  assert.equal(calls.length,0);
+  assert(element('ack-status').textContent.includes('Start a maker run'));
+  run("state.jobs.push({id:'old',name:'old',status:'stopped',settings:{script:'depth_maker'}},{id:'run & 2',name:'<b>x</b>',status:'running',settings:{script:'depth_maker'}})");
+  run("navigate('maker');syncAckPanel();navigate('trade');navigate('funds')");
+  assert.equal(calls.length,0,'Maker, Trade and Funds never fetch chart data');
+  const pending=run("page='activity';syncAckPanel()");
+  assert.match(calls[0].url,/^\/api\/ack-stats\?job_id=run\+%26\+2&scope=all&outcome=all&interval=auto$/);
+  assert(!element('ack-job').innerHTML.includes('<b>x</b>'));
+  run('syncAckPanel();syncAckPanel()');
+  assert.equal(calls.length,1);
+  element('ack-scope').value='order';
+  element('ack-interval').value='10';
+  const updated=run('syncAckPanel()');
+  assert(calls[0].opts.signal.aborted);
+  assert(calls[1].url.endsWith('scope=order&outcome=all&interval=10'));
+
+  const stats={
+    job_id:'run & 2',scope:'order',interval_seconds:10,
+    outcome:'all',breakdown:{accepted:3,rejected:1,unclassified:0},
+    started_at:'2026-01-01T00:00:00Z',as_of:'2026-01-01T00:00:35Z',
+    summary:{mean_ms:5,median_ms:2,p95_ms:14,count:4},
+    buckets:[
+      {start:'2026-01-01T00:00:00Z',count:3,mean_ms:2,median_ms:2,p95_ms:2},
+      {start:'2026-01-01T00:00:10Z',count:0,mean_ms:null,median_ms:null,p95_ms:null},
+      // One omitted empty interval plus a five-second partial interval.
+      {start:'2026-01-01T00:00:30Z',count:1,mean_ms:14,median_ms:14,p95_ms:14},
+    ],
+  };
+  const result=data=>({ok:true,json:async()=>data});
+  calls[1].resolve(result(stats));
+  await updated;
+  calls[0].resolve(result({...stats,scope:'all',summary:{count:9000}}));
+  await pending;
+  assert.equal(element('ack-total-count').textContent,'4','Late result cannot replace a newer selection');
+  assert.equal(element('ack-accepted').textContent,'3');
+  assert.equal(element('ack-rejected').textContent,'1');
+  assert(element('ack-unclassified-label').hidden);
+  assert(element('ack-definition').textContent.includes('including rejects'));
+  assert.equal(element('ack-total-mean_ms').textContent,'5 ms','Use the run summary even with unequal bucket weights');
+  assert.equal(element('ack-total-median_ms').textContent,'2 ms');
+  assert.equal(element('ack-total-p95_ms').textContent,'14 ms');
+  assert.deepEqual(draws.filter(([metric])=>metric==='mean_ms'),[
+    ['mean_ms','move',0],['mean_ms','line',100],['mean_ms','move',300],['mean_ms','line',350],
+  ],'Preserve elapsed time and break latency lines across empty intervals');
+  assert.equal(draws.filter(([,op])=>op==='bar').length,2);
+  run('showAckBucket(2)');
+  assert(element('ack-readout').textContent.includes('P95 — · 0 ACKs'));
+  element('ack-count').onkeydown({key:'ArrowRight',preventDefault(){}});
+  assert(element('ack-readout').textContent.includes('P95 14 ms · 1 ACK'));
+  assert.equal(run('ackCursor'),3);
+  assert(timers.has(run('ackTimer')),'A live run refreshes without another state request');
+  document.hidden=true;
+  listeners.visibilitychange();
+  assert(!timers.has(run('ackTimer')),'Hidden tabs do not refresh the chart');
+  run('syncAckPanel()');
+  assert.equal(calls.length,2);
+
+  document.hidden=false;
+  element('ack-job').value='old';
+  element('ack-outcome').value='accepted';
+  const historical=run('syncAckPanel()');
+  assert(calls[2].url.includes('job_id=old&scope=order&outcome=accepted'));
+  const oldStats={...stats,job_id:'old',ended_at:stats.as_of,breakdown:{accepted:0,rejected:3001,unclassified:2}};
+  calls[2].resolve(result({...oldStats,outcome:'accepted',summary:{count:0},buckets:[]}));
+  await historical;
+  assert(!timers.has(run('ackTimer')),'A finished run does not need recurring requests');
+  assert.equal(element('ack-total-count').textContent,'0');
+  assert.equal(element('ack-total-p95_ms').textContent,'—');
+  assert(element('ack-status').textContent.includes('No timed responses'));
+  assert.equal(element('ack-rejected').textContent,'3,001','Breakdown remains visible for an empty filtered series');
+  assert.equal(element('ack-unclassified').textContent,'2');
+  assert(!element('ack-unclassified-label').hidden);
+  element('ack-outcome').value='rejected';
+  const rejects=element('ack-outcome').onchange();
+  assert(calls[3].url.includes('outcome=rejected'));
+  assert(element('ack-breakdown').hidden,'Clear old counts while changing filters');
+  const rejected={count:3001,mean_ms:7,median_ms:7,p95_ms:7};
+  calls[3].resolve(result({...oldStats,outcome:'rejected',summary:rejected,buckets:[{start:stats.started_at,...rejected}]}));
+  await rejects;
+  assert.equal(element('ack-total-count').textContent,'3,001');
+  assert.equal(element('ack-total-p95_ms').textContent,'7 ms');
+  assert(element('ack-definition').textContent.includes('rejected'));
+  element('ack-scope').value='mass_cancel';
+  const failed=run('syncAckPanel()');
+  calls[4].resolve({ok:false});
+  await failed;
+  assert(element('ack-status').textContent.includes('Retrying'));
+  assert(timers.has(run('ackTimer')));
+  run("navigate('maker');syncAckPanel()");
+  assert(!timers.has(run('ackTimer')),'Leaving Activity cancels retries');
+  assert.equal(calls.length,5);
+  run("navigate('activity')");
+  assert.equal(calls.length,6,'Returning to Activity requests the selected series again');
+  assert.equal(calls[5].url,calls[4].url);
+  run("navigate('funds')");
+  assert(calls[5].opts.signal.aborted,'Leaving Activity cancels an in-flight request');
+  calls[5].resolve({ok:false});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert(!timers.has(run('ackTimer')),'Late errors do not restart polling off Activity');
+}
+
+async function testAckViewer(){
+  const replacement = function(...children){this.children=children;};
+  const header={replaceChildren:replacement},brand={};
+  document.querySelector=selector=>selector==='header'?header:brand;
+  document.body={replaceChildren:replacement};
+  document.createElement=()=>({});
+  element('workspace').replaceChildren=replacement;
+  context.setInterval=()=>{};
+  const urls=[];
+  context.fetch=async url=>{
+    urls.push(url);
+    return {ok:true,json:async()=>({jobs:[{id:'only',name:'Run',status:'running'}]})};
+  };
+  run('openAckViewer()');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(urls.slice(0,2),['/api/state','/api/ack-stats?job_id=only&scope=mass_cancel&outcome=rejected&interval=10']);
+  assert.equal(header.children[0],brand);
+  assert.equal(header.children[1].textContent,'Read-only');
+  assert.deepEqual(document.body.children,[header,element('workspace'),element('toast')]);
+  assert.deepEqual(element('workspace').children,[element('ack-panel')]);
+  document.hidden=true;
+  await run('refreshAckJobs()');
+  assert.equal(urls.length,2,'Hidden viewer polls neither state nor analytics');
+  run('resetAckPanel()');
+}
+testControlOutcomes().then(testMassRestart).then(testAckStats).then(testAckViewer).then(() => {
+  console.log('GUI regressions passed: stable controls, continuous runs, offline lifecycle, informational previews, scoped mass cancel/restart, partial reconciliation, ACK charts and read-only viewer.');
 }).catch(error => { console.error(error); process.exitCode = 1; });

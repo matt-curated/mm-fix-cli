@@ -9,6 +9,7 @@ import time
 import uuid
 
 from gui_core import utc
+from gui_store import resident
 
 SETTLEMENT_TIMEOUT_SECONDS = 10.0
 SETTLEMENT_POLL_SECONDS = 0.25
@@ -241,14 +242,14 @@ async def execute(service, operation, ticket):
         service.mass_cancel_lock = asyncio.Lock()
     async with service.mass_cancel_lock:
         if any(op is not operation and op['kind']=='script_mass_cancel' and op['status']=='unknown'
-               for op in service.operations.values()):
+               for op in resident(service.operations).values()):
             raise ValueError('A mass-cancel outcome is unknown. Reconcile it before another mass cancel.')
         value = getattr(service, 'mass_cancel_previews', {}).get(ticket)
         if not value or value[0] < time.monotonic():
             raise ValueError('Mass-cancel preview expired or was already used. Preview again.')
         confirmed = value[1]
         job_id, markets = confirmed['job_id'], confirmed['markets']
-        for previous in service.operations.values():
+        for previous in resident(service.operations).values():
             previous_scope = previous.get('mass_cancel', {})
             if previous is not operation and previous.get('kind')=='script_mass_cancel' and previous_scope.get('requires_reconciliation') and set(markets).intersection(previous_scope.get('markets', [])):
                 raise ValueError('An overlapping mass-cancel scope requires reconciliation. No new FIX q request was sent.')
@@ -280,6 +281,8 @@ async def execute(service, operation, ticket):
                 attempt = dict(symbol=symbol, status='not_sent', started_at=utc())
                 scope['attempts'].append(attempt)
                 operation.update(phase='not_sent', ack_ms=None)
+                operation.pop('ack_at', None)
+                operation.pop('ack_outcome', None)
                 operation.pop('request_cl_ord_id', None)
                 operation.pop('fix_response', None)
                 service.save()
@@ -294,7 +297,9 @@ async def execute(service, operation, ticket):
                     raise
                 finally:
                     attempt.update(request_cl_ord_id=operation.get('request_cl_ord_id'),
-                                   ack_ms=operation.get('ack_ms'), fix_response=operation.get('fix_response'),
+                                   ack_ms=operation.get('ack_ms'), ack_at=operation.get('ack_at'),
+                                   ack_outcome=operation.get('ack_outcome'),
+                                   fix_response=operation.get('fix_response'),
                                    finished_at=utc())
                     service.save()
             operation['phase'] = 'confirming'

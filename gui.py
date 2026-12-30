@@ -9,8 +9,10 @@ import logging
 from pathlib import Path
 import secrets
 import signal
+import sqlite3
 
 from aiohttp import web
+from gui_ack_stats import AckHistory
 from gui_core import Service
 from gui_login import LoginError, LoginHost
 from gui_strategies import SCRIPTS
@@ -19,7 +21,7 @@ HERE = Path(__file__).resolve().parent
 ASSETS = HERE / 'gui_assets'
 
 
-def application(service, port, token=None):
+def application(service, port, token=None, *, analytics_only=False):
     host = service if isinstance(service, LoginHost) else LoginHost(
         getattr(service, 'state_dir', HERE / 'state/gui'), service, start_background=False)
     token = token or secrets.token_urlsafe(32)
@@ -29,6 +31,8 @@ def application(service, port, token=None):
     cookie_name = f'curated_gui_{port}'
     hosts = {f'127.0.0.1:{port}', f'localhost:{port}'}
     origins = {'http://' + host for host in hosts}
+    history = AckHistory(host.state_dir / 'gui-state.sqlite3')
+    stats_lock = asyncio.Lock()
 
     @web.middleware
     async def guard(request, handler):
@@ -70,10 +74,37 @@ def application(service, port, token=None):
         return web.FileResponse(ASSETS / name)
 
     async def bootstrap(request):
+        if analytics_only:
+            return web.json_response(dict(ack_stats=True, analytics_only=True, login_required=False,
+                                          scripts={}, defaults={}, network='testnet'))
         return web.json_response({'csrf': csrf, 'scripts': SCRIPTS, 'network': 'testnet',
-                                 'login_required': host.login_required, 'defaults': host.defaults()})
+                                 'login_required': host.login_required, 'defaults': host.defaults(),
+                                 'uncapped_maker': True, 'ack_stats': True})
+
+    async def ack_stats(request):
+        if host.login_required and not analytics_only:
+            return web.json_response({'error': 'Sign in to view run statistics.'}, status=403)
+        query = dict(request.query)
+        if len(query) != len(request.query):
+            raise ValueError('Specify each ACK filter only once.')
+
+        def render():
+            return json.dumps(history.get(query.get('job_id'), query.get('interval', 'auto'),
+                                          query.get('scope', 'all'), outcome=query.get('outcome', 'all')),
+                              separators=(',', ':'))
+        try:
+            async with stats_lock:
+                result = await asyncio.to_thread(render)
+            return web.Response(text=result, content_type='application/json')
+        except (OSError, sqlite3.Error):
+            return web.json_response({'error': 'Run statistics temporarily unavailable.'}, status=503)
 
     async def state(request):
+        if analytics_only:
+            try:
+                return web.json_response({'jobs': await asyncio.to_thread(history.jobs)})
+            except (OSError, sqlite3.Error):
+                return web.json_response({'error': 'Run history temporarily unavailable.'}, status=503)
         return web.Response(text=json.dumps(host.snapshot(), default=str), content_type='application/json')
 
     async def login(request):
@@ -101,8 +132,10 @@ def application(service, port, token=None):
     app.router.add_get('/assets/{name}', asset)
     app.router.add_get('/api/bootstrap', bootstrap)
     app.router.add_get('/api/state', state)
-    app.router.add_post('/api/login', login)
-    app.router.add_post('/api/action', action)
+    app.router.add_get('/api/ack-stats', ack_stats)
+    if not analytics_only:
+        app.router.add_post('/api/login', login)
+        app.router.add_post('/api/action', action)
     return app
 
 
@@ -146,10 +179,20 @@ def main():
     p.add_argument('--state-dir', type=Path, default=HERE / 'state/gui')
     p.add_argument('--port', type=int, default=8790)
     p.add_argument('--connect', action='store_true', help='Connect to testnet on startup; does not submit orders or transfers')
+    p.add_argument('--stats-only', action='store_true', help='Read-only maker ACK dashboard for an existing GUI journal')
     args = p.parse_args()
     if not 1024 <= args.port <= 65535:
         p.error('port must be 1024..65535')
     logging.basicConfig(level=logging.WARNING)
+    if args.stats_only:
+        if args.connect:
+            p.error('--stats-only cannot connect to FIX')
+        if not (args.state_dir / 'gui-state.sqlite3').is_file():
+            p.error('No existing GUI journal in the selected state directory')
+        host = LoginHost(args.state_dir, start_background=False)
+        web.run_app(application(host, args.port, analytics_only=True),
+                    host='127.0.0.1', port=args.port, access_log=None)
+        return
     asyncio.run(run(args))
 
 

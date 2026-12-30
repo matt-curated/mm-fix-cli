@@ -6,7 +6,8 @@ key. Each save is atomic across collections and the optional bounded log list.
 """
 import json
 import os
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 import sqlite3
 
@@ -21,11 +22,102 @@ def _encode(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), default=str)
 
 
+class _Records(MutableMapping):
+    """Ordered ID index with a bounded tail and all live/dirty records in RAM.
+
+    A completed operation can include kilobytes of nested FIX reports. Keep
+    the IDs for cheap duplicate detection, but fetch an old payload by primary
+    key only when explicitly requested. The caller still owns dirty tracking.
+    """
+
+    def __init__(self, db, name, tail, keep):
+        self.db, self.name, self.tail, self.keep = db, name, tail, keep
+        self.keys_in_order = {}
+        self.rows = {}
+        self.recent = OrderedDict()
+        self.pending = set()
+        self.reads = OrderedDict()
+
+    def __len__(self):
+        return len(self.keys_in_order)
+
+    def __iter__(self):
+        return iter(self.keys_in_order)
+
+    def __reversed__(self):
+        return reversed(self.keys_in_order)
+
+    def __contains__(self, key):
+        return key in self.keys_in_order
+
+    def __getitem__(self, key):
+        if key in self.rows:
+            return self.rows[key]
+        if key not in self.keys_in_order:
+            raise KeyError(key)
+        if key not in self.reads:
+            row = self.db.execute('SELECT value FROM state_records WHERE collection=? AND key=?',
+                                  (self.name, key)).fetchone()
+            if row is None:
+                raise KeyError(key)
+            self.reads[key] = json.loads(row[0])
+            if len(self.reads) > 64:
+                self.reads.popitem(last=False)
+        else:
+            self.reads.move_to_end(key)
+        return self.reads[key]
+
+    def _put(self, key, value):
+        if key not in self.keys_in_order:
+            self.keys_in_order[key] = None
+            self.recent[key] = None
+            if len(self.recent) > self.tail:
+                oldest, _ = self.recent.popitem(last=False)
+                self._release(oldest)
+        self.reads.pop(key, None)
+        self.rows[key] = value
+
+    def __setitem__(self, key, value):
+        self.pending.add(key)
+        self._put(key, value)
+
+    def __delitem__(self, key):
+        del self.keys_in_order[key]
+        self.recent.pop(key, None)
+        self.rows.pop(key, None)
+        self.reads.pop(key, None)
+        self.pending.discard(key)
+
+    def _release(self, key):
+        if key not in self.recent and key not in self.pending and not self.keep(self.rows[key]):
+            del self.rows[key]
+
+    def committed(self, key, value):
+        self._put(key, value)
+        self.pending.discard(key)
+        self._release(key)
+
+
+def resident(records):
+    """All live rows, unsaved changes and recent history, without disk I/O."""
+    return records.rows if isinstance(records, _Records) else records
+
+
+def pin_record(records, key):
+    """Call on mark_dirty after an in-place edit, before the next await."""
+    if isinstance(records, _Records):
+        if key not in records.rows:
+            records.rows[key] = records[key]
+            records.reads.pop(key, None)
+        records.pending.add(key)
+
+
 class Store:
     """SQLite WAL store; intended for one event-loop thread per instance."""
 
     def __init__(self, path, legacy_json_path=None):
         self.path = Path(path)
+        self._compact = {}
         self.legacy_json_path = Path(legacy_json_path) if legacy_json_path else None
         self.legacy_backup_path = (self.legacy_json_path.with_name(
             self.legacy_json_path.name + '.migrated.bak') if self.legacy_json_path else None)
@@ -125,15 +217,48 @@ class Store:
 
     def load(self):
         """Read a consistent startup snapshot as ordinary dictionaries/lists."""
+        return self._read({}, None)
+
+    def load_compact(self, *, terminal, on_order=None):
+        """Stream once at login. on_order sees even archived rows for fill totals.
+
+        All nonterminal orders remain addressable in RAM, including those not
+        listed on the latest status response. Unresolved mass cancels can have
+        a failed operation status and still require reconciliation.
+        """
+        db = self._connection
+        compact = {
+            'operations': _Records(db, 'operations', 250, lambda op:
+                op.get('status') in ('queued', 'running', 'unknown')
+                or op.get('mass_cancel', {}).get('requires_reconciliation')),
+            'orders': _Records(db, 'orders', 1000, lambda row: row.get('status') not in terminal),
+        }
+        saved = self._read(compact, on_order)
+        self._compact = compact
+        return saved
+
+    def _read(self, compact, on_order):
         db = self._connection
         saved = {name: {} for name in COLLECTIONS}
+        saved.update(compact)
+        owners = {}
         saved['logs'] = []
         db.execute('BEGIN')
         try:
             for name, key, value in db.execute('SELECT collection, key, value FROM state_records ORDER BY rowid'):
                 if name not in COLLECTIONS:
                     raise ValueError('Unknown collection in GUI state database: ' + name)
-                saved[name][key] = json.loads(value)
+                row = json.loads(value)
+                # Mass status checks consult this for every open order.
+                # Share typically identical job IDs without a disk lookup.
+                if compact and name == 'ownership' and isinstance(row, str):
+                    row = owners.setdefault(row, row)
+                if name in compact:
+                    compact[name].committed(key, row)
+                else:
+                    saved[name][key] = row
+                if name == 'orders' and on_order is not None:
+                    on_order(key, row)
             row = db.execute("SELECT value FROM state_meta WHERE key='logs'").fetchone()
             if row:
                 saved['logs'] = json.loads(row[0])
@@ -168,6 +293,14 @@ class Store:
             if db.in_transaction:
                 db.execute('ROLLBACK')
             raise
+        # Only a successful commit allows dirty records to leave memory.
+        if self._compact:
+            for name, key in removals:
+                if name in self._compact and key in self._compact[name]:
+                    del self._compact[name][key]
+            for name, records in self._compact.items():
+                for key, value in changes.get(name, {}).items():
+                    records.committed(key, value)
 
     def save_logs(self, logs):
         self.save_changes({}, logs=logs)

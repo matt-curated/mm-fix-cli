@@ -13,10 +13,11 @@ from pathlib import Path
 import time
 import uuid
 
-from cli import Client, CommandError, Turn, parser, read_config, fresh_journal, top
+from cli import Client, CommandError, SEND_BATCH, Turn, parser, read_config, fresh_journal, top
 from fix_codec import Message
 from fix_runtime import BPS, Book, Halt, dec, fmt
 from gui_funds import Funds
+from gui_store import Store, pin_record, resident
 
 # One pass over the uncertain requests: at most this many, begun within this long.
 RECOVER_AT_ONCE, RECOVER_SECONDS = 200, 8
@@ -25,6 +26,45 @@ TERMINAL = {'2', '4', '8', 'C'}
 STATUS = {'0': 'New', '1': 'Partially filled', '2': 'Filled', '4': 'Cancelled', '8': 'Rejected', 'A': 'Pending', '6': 'Pending cancel', 'C': 'Expired'}
 COMMAND_SCOPE = contextvars.ContextVar('curated_gui_command', default=None)
 OPERATION_SCOPE = contextvars.ContextVar('curated_gui_operation', default=None)
+WRITER_TICKET = contextvars.ContextVar('curated_writer_ticket', default=None)
+
+
+class WritePipeline:
+    """Prepare the next native write while earlier requests await replies.
+
+    A ticket lives only until the sender takes the request, or local validation
+    fails. Never allocate an entire million-tick plan behind a stalled writer.
+    ACKs, reservations, and final outcomes remain with the operation tasks.
+    """
+    def __init__(self, service):
+        self.service = service
+        self.waiting = 0
+        self.ready = asyncio.Event()
+        self.ready.set()
+
+    def start(self, coroutine):
+        batch = getattr(getattr(self.service, 'fix', None), 'write_batch', None)
+        if not batch:
+            return asyncio.create_task(coroutine)
+        self.waiting += 1
+        if self.waiting >= batch:
+            self.ready.clear()
+        taken = False
+
+        def release(*_):
+            nonlocal taken
+            if not taken:
+                taken = True
+                self.waiting -= 1
+                self.ready.set()
+
+        token = WRITER_TICKET.set(release)
+        try:
+            task = asyncio.create_task(coroutine)
+        finally:
+            WRITER_TICKET.reset(token)
+        task.add_done_callback(release)
+        return task
 
 
 def utc():
@@ -65,6 +105,7 @@ REPORT_ONLY = ('exec_id', 'exec_type', 'text')
 
 class GuiClient(Client):
     urgent_roles = ('OE', 'MD')
+    write_batch = SEND_BATCH
 
     def __init__(self, service, *args, **kwargs):
         self.service = service
@@ -174,6 +215,9 @@ class GuiClient(Client):
     async def before_send(self, role, request):
         op = self.service.current_operation
         if op and request.msg_type in ('D', 'F', 'G', 'q'):
+            release = WRITER_TICKET.get()
+            if release:
+                release()
             async with self.service.fix_lock:
                 if getattr(self.service, '_recovering', False):
                     op['phase'] = 'not_sent'
@@ -181,6 +225,12 @@ class GuiClient(Client):
                 self.service.require_connected()
                 if op['kind'] == 'order':
                     self.service.prepare_order(op, reserve=False)
+                elif op['kind'] == 'cancel' and op.get('payload', {}).get('cancel_reason') == 'reprice':
+                    # A cancel can wait in the limiter after the maker reviewed
+                    # its grid. Losing a reference never authorizes withdrawing
+                    # that depth; validate again at the actual send boundary.
+                    op['phase'] = 'not_sent'
+                    self.service.prepare_reprice_cancel(op)
                 op.update(request_cl_ord_id=request.get(11), phase='sending', submitted_at=utc())
             self.service.mark_dirty('operations', op['id'])
 
@@ -188,14 +238,27 @@ class GuiClient(Client):
         # An order is known to be on its way before it can be.
         self.service.save()
 
+    async def send(self, role, request):
+        await super().send(role, request)
+        # The adapter's rolling timestamp history can evict an old request
+        # during a long ACK delay. Keep its wire timestamp with the operation.
+        op = self.service.current_operation
+        if op and request.msg_type in ('D', 'F', 'G', 'q'):
+            op['sent_at_ns'] = self.sessions[role].sent_at_ns.get(request.get(11))
+
     async def exchange(self, role, request, accept, done=lambda rows: True):
         started = time.perf_counter_ns()
         op = self.service.current_operation
         rows = await super().exchange(role, request, accept, done)
         if op and request.msg_type in ('D', 'F', 'G', 'q'):
-            sent = self.sessions[role].sent_at_ns.get(request.get(11))
+            sent = op.get('sent_at_ns') or self.sessions[role].sent_at_ns.get(request.get(11))
             received = getattr(rows[-1], 'received_at_ns', None)
             op['ack_ms'] = round((received - sent) / 1e6, 3) if sent and received and received >= sent else None
+            if op['ack_ms'] is not None:
+                # Project the adapter's monotonic receipt onto UTC. Scheduling
+                # delay between the wire callback and this task is excluded.
+                wall_ns = time.time_ns() - (time.perf_counter_ns() - received)
+                op['ack_at'] = datetime.fromtimestamp(wall_ns / 1e9, timezone.utc).isoformat()
             op['request_ms'] = round((time.perf_counter_ns() - started) / 1e6, 3)
             op['sent_at_ns'], op['received_at_ns'] = sent, received
             op['fix_response'] = public_order(rows[-1]) if top(rows[-1], 35) == '8' else {'type': top(rows[-1], 35), 'text': top(rows[-1], 58)}
@@ -208,6 +271,7 @@ class GuiClient(Client):
                     reject_reason=top(rows[-1], 532), total_affected_orders=top(rows[-1], 533))
             rejected = top(rows[-1], 35) in ('9', 'j', '3') or top(rows[-1], 150) == '8' or (top(rows[-1], 35)=='r' and top(rows[-1], 531)=='0')
             op['phase'] = 'rejected' if rejected else 'acknowledged'
+            op['ack_outcome'] = 'rejected' if rejected else 'accepted'
             self.service.save_soon()
         return rows
 
@@ -226,22 +290,34 @@ class Service:
 
     def mark_dirty(self, collection, key):
         if hasattr(self, '_dirty'):
+            pin_record(getattr(self, collection, None), key)
             self._dirty.setdefault(collection, set()).add(key)
+        if collection == 'operations' and hasattr(self, '_order_barriers'):
+            self._index_barrier(key)
+
+    def _index_barrier(self, key):
+        op = self.operations[key]
+        if op.get('status') == 'unknown' or (op.get('kind') == 'script_mass_cancel' and
+                (op.get('status') in ('queued', 'running') or op.get('mass_cancel', {}).get('requires_reconciliation'))):
+            self._order_barriers.add(key)
+        else:
+            self._order_barriers.discard(key)
 
     def __init__(self, cfg, config_dir, state_dir):
         self.cfg, self.config_dir, self.state_dir = cfg, config_dir, state_dir
         state_dir.mkdir(parents=True, exist_ok=True)
         self.state_file = state_dir / 'gui-state.json'
-        from gui_store import Store
         self.store = Store(state_dir / 'gui-state.sqlite3', self.state_file)
-        saved = self.store.load()
+        self._reset_order_indexes()
+        saved = self.store.load_compact(terminal=TERMINAL,
+                                        on_order=lambda oid, row: self._index_order(oid, row, 1))
         self._dirty, self._small_cache, self._logs_dirty = {}, {}, False
         self.operations = saved.get('operations', {})
         self.jobs = saved.get('jobs', {})
         self.profiles = saved.get('profiles', {})
         self.ownership = saved.get('ownership', {})
         self.orders = saved.get('orders', {})
-        for op in self.operations.values():
+        for op in resident(self.operations).values():
             if op['status'] in ('queued', 'running'):
                 op.update(status='unknown' if op['kind'] in ('order', 'cancel', 'transfer', 'script_mass_cancel') else 'interrupted', error='Server stopped before the outcome was recorded. Reconcile before retrying.')
                 self.mark_dirty('operations', op['id'])
@@ -250,8 +326,11 @@ class Service:
                 job.update(status='interrupted', message='Server restarted. Clean up this script’s orders before restarting it.')
             job.pop('mass_cancel_in_progress', None)
         self.logs = deque(saved.get('logs', [])[-500:], maxlen=1000)
-        self._unresolved = {key for key, op in self.operations.items() if op['status'] in ('queued', 'running', 'unknown') or op.get('mass_cancel', {}).get('requires_reconciliation')}
-        self._rebuild_order_indexes()
+        self._unresolved = {key for key, op in resident(self.operations).items() if op['status'] in ('queued', 'running', 'unknown') or op.get('mass_cancel', {}).get('requires_reconciliation')}
+        self._order_barriers = set()
+        for key in self._unresolved:
+            self._index_barrier(key)
+        self._restore_pending_orders()
         self.fix, self.capture = None, Capture(self)
         self.books, self.book_errors = {}, {}
         self.fix_lock, self.connect_lock = asyncio.Lock(), asyncio.Lock()
@@ -266,7 +345,7 @@ class Service:
         self.tasks, self.job_tasks, self.stop_events, self.previews = {}, {}, {}, {}
         self.pause_events, self.cancel_events = {}, {}
         self.funding_reservations = {}
-        for op in self.operations.values():
+        for op in resident(self.operations).values():
             reservation = op.get('funding_reservation')
             if op['status'] == 'unknown' and reservation and reservation.get('status') != 'released':
                 reservation.update(status='pending', committed_at=None)
@@ -330,6 +409,8 @@ class Service:
                     self._small_cache[(name, key)] = encoded
         changes = {name:{key:getattr(self, name)[key] for key in keys} for name,keys in self._dirty.items() if keys}
         for key in self._dirty.get('operations', ()):
+            if hasattr(self, '_order_barriers'):
+                self._index_barrier(key)
             if self.operations[key]['status'] in ('queued', 'running', 'unknown') or self.operations[key].get('mass_cancel', {}).get('requires_reconciliation'):
                 self._unresolved.add(key)
             else:
@@ -346,17 +427,30 @@ class Service:
         self.logs.append(row)
         self._logs_dirty = True
 
-    def _rebuild_order_indexes(self):
+    def _reset_order_indexes(self):
         self._active_orders, self._owner_orders, self._owner_market_orders = {}, {}, {}
+        self._order_id_by_client = {}
         self._quantity_at, self._filled_at = {}, {}
         self._self_trade_books, self._self_trade_pending = {}, {}
+
+    def _rebuild_order_indexes(self):
+        self._reset_order_indexes()
         for oid, row in self.orders.items():
             self._index_order(oid, row, 1)
-        for operation in getattr(self, 'operations', {}).values():
+        self._restore_pending_orders()
+
+    def _restore_pending_orders(self):
+        for operation in resident(getattr(self, 'operations', {})).values():
             if operation.get('kind') == 'order' and operation.get('status') == 'unknown':
                 self._reserve_self_trade(operation)
 
     def _index_order(self, oid, row, direction):
+        client_id = row.get('cl_ord_id')
+        if client_id:
+            if direction > 0:
+                self._order_id_by_client[client_id] = oid
+            elif self._order_id_by_client.get(client_id) == oid:
+                self._order_id_by_client.pop(client_id)
         owner, symbol = row.get('owner'), row.get('symbol')
         owner_market = owner, symbol
         filled = dec(row.get('filled') or 0) * dec(row.get('avg_price') or row.get('price') or 0)
@@ -591,6 +685,29 @@ class Service:
             scope['active'] = False
             COMMAND_SCOPE.reset(token)
 
+    def prepare_reprice_cancel(self, operation):
+        from dense_grid import build_grid
+        from gui_strategies import reference_for
+        try:
+            job = self.jobs[operation['job_id']]
+            row = self.orders[operation['payload']['order_id']]
+            if row.get('owner') != job['id']:
+                raise ValueError('The order no longer belongs to this script')
+            if row.get('status') in TERMINAL:
+                raise ValueError('The order is already closed')
+            stop = self.stop_events.get(job['id'])
+            pause = getattr(self, 'pause_events', {}).get(job['id'])
+            if (stop and stop.is_set()) or (pause and pause.is_set()):
+                raise ValueError('Script quoting is paused or stopped')
+            market = self.fix.markets[row['symbol']]
+            settings = job['settings']
+            reference, bid, ask = reference_for(self, market, settings, job['id'])
+            plan = build_grid(market, reference, settings['bands'], bid, ask)
+        except Exception as exc:
+            raise ValueError('Automatic repricing cancellation was not sent: '+str(exc)) from exc
+        if plan.quote_at(row['side'], dec(row['price'])) is not None:
+            raise ValueError('Automatic repricing cancellation was not sent: the order is valid in the current price grid')
+
     def prepare_order(self, operation, reserve=False):
         payload = operation['payload']
         self.check_order_barrier(payload['symbol'])
@@ -615,7 +732,9 @@ class Service:
         if getattr(self, '_recovering', False):
             raise ValueError('Waiting for connection and account reconciliation')
         operations = getattr(self, 'operations', {})
-        candidates = (operations[key] for key in self._unresolved) if hasattr(self, '_unresolved') else operations.values()
+        # Ordinary requests awaiting their ACK cannot block another order.
+        barriers = getattr(self, '_order_barriers', getattr(self, '_unresolved', None))
+        candidates = (operations[key] for key in barriers) if barriers is not None else operations.values()
         for op in candidates:
             mass = op.get('mass_cancel', {})
             if op.get('status') == 'unknown' and op.get('kind') in ('order', 'cancel', 'script_mass_cancel'):
@@ -631,7 +750,7 @@ class Service:
 
     async def refresh_orders(self):
         async with self.reconcile_lock:
-            baseline = {oid: row.get('oe_revision', 0) for oid, row in self.orders.items()}
+            baseline = {oid: row.get('oe_revision', 0) for oid, row in resident(self.orders).items()}
             self._order_refresh_versions = baseline
             try:
                 rows = await self.command(['orders'])
@@ -642,7 +761,7 @@ class Service:
                         fields = {x['tag']: x['value'] for x in event['fields']}
                         if fields.get(37) not in (None, 'NONE') and fields.get(39) not in TERMINAL:
                             active.add(fields[37])
-                for oid in list(self.orders):
+                for oid in list(resident(self.orders)):
                     await turn.over()
                     row = self.orders[oid]  # As it is now: reports arrive in between.
                     if row.get('status') not in TERMINAL and row.get('oe_revision', 0) <= baseline.get(oid, 0):
@@ -773,7 +892,7 @@ class Service:
             value = self.previews.pop(p['ticket'], None)
             if not value or value[0] < time.monotonic():
                 raise ValueError('Transfer preview expired. Preview the amount again.')
-            if any(x['status'] == 'unknown' and x['kind'] == 'transfer' for x in self.operations.values()):
+            if any(x['status'] == 'unknown' and x['kind'] == 'transfer' for x in resident(self.operations).values()):
                 raise ValueError('Reconcile the uncertain transfer before sending another one')
             await self.funds.submit(value[1], op)
         elif kind == 'reconcile':
@@ -873,7 +992,12 @@ class Service:
                 target = previous['payload']['order_id']
             if not target:
                 raise ValueError('No order identifier was recorded; inspect the FIX journal')
-            known = self.orders.get(target) or next((x for x in self.orders.values() if x.get('cl_ord_id') == target), {})
+            # Avoid a separate SQLite lookup for every historical order.
+            known = self.orders.get(target)
+            if not known:
+                oid = getattr(self, '_order_id_by_client', {}).get(target)
+                known = self.orders.get(oid) or next((x for x in resident(self.orders).values()
+                                                     if x.get('cl_ord_id') == target), {})
             symbol = known.get('symbol') or previous.get('symbol') or previous['payload'].get('symbol')
             side = known.get('side') or previous.get('side') or previous['payload'].get('side')
             if not symbol or side not in ('1', '2', 'buy', 'sell'):

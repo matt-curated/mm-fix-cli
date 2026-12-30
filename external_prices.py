@@ -4,6 +4,7 @@ Run ``python external_prices.py`` to audit the complete catalog without trading.
 """
 import asyncio
 from datetime import datetime, timezone
+from decimal import InvalidOperation
 import json
 from pathlib import Path
 import time
@@ -53,6 +54,7 @@ class ExternalPrices:
         catalog = catalog or json.loads((HERE / 'markets.catalog.json').read_text())['markets']
         self.catalog = {x['symbol']: x for x in catalog}
         self.data, self.errors = {}, {}
+        self.invalid_quotes = set()
         self.lock = None
         self.last_poll = 0
         self.last_metadata = 0
@@ -83,6 +85,7 @@ class ExternalPrices:
         self.data[symbol] = dict(price=fmt(dec(price)), received_at=stamp(received), received_epoch=received,
                                  received_monotonic=time.monotonic(), **fields)
         self.errors.pop(symbol, None)
+        self.invalid_quotes.discard(symbol)
 
     def row(self, symbol, allow_daily=False):
         if symbol in self.catalog and symbol.split('_')[0] in TENORS:
@@ -91,11 +94,14 @@ class ExternalPrices:
         data = self.data.get(symbol, {})
         result = dict(symbol=symbol, **spec, **{k:v for k,v in data.items() if k not in ('received_epoch', 'received_monotonic')})
         result.update(eligible=False, status='unavailable')
-        if symbol in self.errors:
-            result['reason'] = self.errors[symbol]
+        refresh_error = self.errors.get(symbol)
+        if refresh_error:
+            result['refresh_error'] = refresh_error
+        if symbol in self.invalid_quotes:
+            result['reason'] = refresh_error or 'External instrument is unavailable'
             return result
         if not data:
-            result['reason'] = 'Waiting for an external quote'
+            result['reason'] = refresh_error or 'Waiting for an external quote'
             return result
         age = max(0, time.monotonic() - data['received_monotonic'])
         result['received_age_seconds'] = round(age, 1)
@@ -106,13 +112,18 @@ class ExternalPrices:
             else:
                 result.update(status='daily_reference', eligible=allow_daily,
                               reason='Daily informational reference; not a live executable FX price')
+                if refresh_error:
+                    result['reason'] += '; latest refresh failed: ' + refresh_error
             return result
         source_age = time.time() - data['published_epoch'] if data.get('published_epoch') is not None else age
         result['source_age_seconds'] = round(source_age, 1) if data.get('published_epoch') is not None else None
         if age > 20 or not -5 <= source_age <= 20:
             result.update(status='stale', reason='External quote is older than 20 seconds or has a future timestamp')
         else:
-            result.update(status='ready', eligible=True, reason='')
+            # A failed poll does not invalidate a quote that still passes both
+            # timestamp checks. Never reset its receipt time or extend its TTL.
+            result.update(status='ready', eligible=True, reason=(
+                'Using the last fresh quote; latest refresh failed: ' + refresh_error if refresh_error else ''))
         return result
 
     def get(self, symbol, allow_daily=False):
@@ -156,23 +167,42 @@ class ExternalPrices:
                 metadata = await self.json_get(http, BINANCE + '/api/v3/exchangeInfo', params)
                 self.instruments = {x['symbol']: x for x in metadata['symbols']}
                 self.last_metadata = time.monotonic()
+            invalid_instruments = set()
+            for name, symbol in names.items():
+                try:
+                    instrument = self.instruments[name]
+                    if (instrument['baseAsset'] + '_' + instrument['quoteAsset']).lower() != symbol or instrument['status'] != 'TRADING':
+                        raise ValueError('External instrument mismatch or trading halted')
+                except (KeyError, TypeError, ValueError) as exc:
+                    # Metadata is already authoritative even if the following
+                    # ticker request times out. Do not resurrect a halted pair.
+                    invalid_instruments.add(symbol)
+                    self.invalid_quotes.add(symbol)
+                    self.errors[symbol] = 'Binance instrument unavailable: ' + str(exc)
             quotes = await self.json_get(http, BINANCE + '/api/v3/ticker/bookTicker', params)
             found, now = {q['symbol']: q for q in quotes}, time.time()
             for name, symbol in names.items():
+                if symbol in invalid_instruments:
+                    continue
                 try:
-                    m, q = self.instruments[name], found[name]
-                    if (m['baseAsset'] + '_' + m['quoteAsset']).lower() != symbol or m['status'] != 'TRADING':
-                        raise ValueError('External instrument mismatch or trading halted')
+                    q = found[name]
                     bid, ask, price = midpoint(q['bidPrice'], q['askPrice'])
                     if dec(q['bidQty']) <= 0 or dec(q['askQty']) <= 0:
                         raise ValueError('External book has no two-sided quantity')
                     self.store(symbol, price, now, bid=fmt(bid), ask=fmt(ask), published_at=None,
                                timestamp_basis='HTTP receipt; Binance bookTicker does not provide a quote timestamp')
-                except (KeyError, ValueError, RuntimeError) as exc:
+                except (KeyError, TypeError, ValueError, RuntimeError, InvalidOperation) as exc:
+                    # A completed response that removes/halts an instrument or
+                    # reports an invalid book is stronger evidence than an old
+                    # cached price, unlike a transient failed HTTP request.
+                    self.invalid_quotes.add(symbol)
                     self.errors[symbol] = 'Binance quote unavailable: ' + str(exc)
         except Exception as exc:
             for symbol in symbols:
-                self.errors[symbol] = 'Binance fetch failed: ' + type(exc).__name__
+                if not isinstance(exc, (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError)):
+                    self.invalid_quotes.add(symbol)
+                if symbol not in self.errors or symbol not in self.invalid_quotes:
+                    self.errors[symbol] = 'Binance fetch failed: ' + type(exc).__name__
 
     async def swissquote(self, http, symbol):
         try:

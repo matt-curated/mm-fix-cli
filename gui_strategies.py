@@ -8,7 +8,8 @@ import time
 import uuid
 
 from fix_runtime import BPS, dec, floor, ceil, fmt
-from gui_core import utc
+from gui_core import WritePipeline, utc
+from gui_store import resident
 from band_depth import DEFAULT_BANDS, validate_bands, plan_quotes, measure_depth
 from dense_grid import build_grid
 
@@ -37,9 +38,9 @@ def validate_settings(value):
     # now metrics only; obsolete values must not affect validation or execution.
     for obsolete in ('max_filled_quote', 'duration_seconds', 'max_mid_move_bps'):
         p.pop(obsolete, None)
-    raw = p.get('max_in_flight', 32)
-    if isinstance(raw, bool) or dec(raw) != int(dec(raw)) or int(dec(raw)) < 1:
-        raise ValueError('max_in_flight must be a positive integer')
+    raw = p.get('max_in_flight', 0)
+    if isinstance(raw, bool) or dec(raw) != int(dec(raw)) or int(dec(raw)) < 0:
+        raise ValueError('max_in_flight must be a nonnegative integer (0 for uncapped)')
     p['max_in_flight'] = int(dec(raw))
     for key, default, low, high in [('refresh_seconds', 5, 2, 300)]:
         raw = p.get(key, default)
@@ -236,7 +237,7 @@ async def job_control(service, job_id, command):
             if job['status'] not in expected or paused == (command=='resume') or service.cancel_events[job_id].is_set():
                 raise RuntimeError('Script did not reach the requested control state')
             if command=='cancel_all':
-                uncertain = any(o.get('job_id')==job_id and o.get('kind') in ('order','cancel') and o.get('status')=='unknown' for o in service.operations.values())
+                uncertain = any(o.get('job_id')==job_id and o.get('kind') in ('order','cancel') and o.get('status')=='unknown' for o in resident(service.operations).values())
                 if service.open_orders(job_id) or uncertain:
                     raise RuntimeError('Cancellation is not fully reconciled; inspect script orders')
         finally:
@@ -325,7 +326,8 @@ def check_cleanup_mass_cancel(service, job, orders):
         raise RuntimeError('Orders appeared after mass-cancel verification; reconcile the market scope. No per-order cancellation was sent.')
     symbols = {order['symbol'] for order in orders}
     operations = getattr(service, 'operations', {})
-    candidates = (operations[key] for key in service._unresolved if key in operations) if hasattr(service, '_unresolved') else operations.values()
+    barriers = getattr(service, '_order_barriers', getattr(service, '_unresolved', None))
+    candidates = (operations[key] for key in barriers if key in operations) if barriers is not None else operations.values()
     blocked = job.get('mass_cancel_in_progress') or any(
         op.get('kind') == 'script_mass_cancel'
         and (op.get('status') in ('queued', 'running', 'unknown') or op.get('mass_cancel', {}).get('requires_reconciliation'))
@@ -335,24 +337,55 @@ def check_cleanup_mass_cancel(service, job, orders):
         raise RuntimeError('Mass cancellation is active or unresolved for this market scope; per-order cleanup is blocked until reconciliation.')
 
 
+async def stream_cancels(service, job, orders):
+    """Drain explicit stop requests at writer speed, retaining every outcome."""
+    writer = WritePipeline(service)
+    pending, failures = set(), []
+
+    def settled(task):
+        pending.discard(task)
+        if task.cancelled():
+            failures.append(asyncio.CancelledError())
+        elif task.exception() is not None:
+            failures.append(task.exception())
+
+    try:
+        for row in orders:
+            await writer.ready.wait()
+            if failures:break
+            check_cleanup_mass_cancel(service, job, [row])
+            task = writer.start(action(service, job, 'cancel', {'order_id':row['order_id']}))
+            pending.add(task)
+            task.add_done_callback(settled)
+            if not getattr(getattr(service, 'fix', None), 'write_batch', None):
+                await asyncio.sleep(0)
+    finally:
+        if pending:
+            await asyncio.gather(*(asyncio.shield(t) for t in tuple(pending)), return_exceptions=True)
+    if failures:raise failures[0]
+
+
 async def cleanup(service, job, symbol=None):
     await service.refresh_orders()
     orders = [order for order in service.open_orders(job['id']) if symbol is None or order['symbol'] == symbol]
     check_cleanup_mass_cancel(service, job, orders)
-    width = job.get('settings', {}).get('max_in_flight', 32)
-    for start in range(0, len(orders), width):
-        batch = orders[start:start+width]
-        # Recheck the exact markets about to be mutated. Copying/scanning the
-        # entire remaining tail on every batch makes large cleanup quadratic.
-        check_cleanup_mass_cancel(service, job, batch)
-        results = await asyncio.gather(*(action(service, job, 'cancel', {'order_id':row['order_id']}) for row in batch), return_exceptions=True)
-        failure = next((result for result in results if isinstance(result, BaseException)), None)
-        if failure:raise failure
+    width = job.get('settings', {}).get('max_in_flight', 0)
+    if not width:
+        await stream_cancels(service, job, orders)
+    else:
+        for start in range(0, len(orders), width):
+            batch = orders[start:start+width]
+            # Recheck the exact markets about to be mutated. Copying/scanning the
+            # entire remaining tail on every batch makes large cleanup quadratic.
+            check_cleanup_mass_cancel(service, job, batch)
+            results = await asyncio.gather(*(action(service, job, 'cancel', {'order_id':row['order_id']}) for row in batch), return_exceptions=True)
+            failure = next((result for result in results if isinstance(result, BaseException)), None)
+            if failure:raise failure
     await service.refresh_orders()
     remaining = [x for x in service.open_orders(job['id']) if symbol is None or x['symbol'] == symbol]
     if remaining:
         raise RuntimeError('Some script orders remain open; cleanup requires attention')
-    uncertain = [x for x in service.operations.values() if x.get('job_id') == job['id'] and x['kind'] == 'order' and x['status'] == 'unknown']
+    uncertain = [x for x in resident(service.operations).values() if x.get('job_id') == job['id'] and x['kind'] == 'order' and x['status'] == 'unknown']
     if uncertain:
         raise RuntimeError('An order outcome is unknown. Reconcile it before marking cleanup complete.')
 
@@ -421,8 +454,9 @@ class Context:
                     for x in self.service.orders.values() if x.get('owner') == self.job['id'] and x['symbol'] == symbol), dec(0))
 
     async def price_watchdog(self, settings, locks):
-        # Runs during long multi-market cycles and refresh sleeps. Cancels only
-        # the affected job/market when a source becomes unusable.
+        # Compatibility watcher for older managed scripts. Source outages are
+        # informational: preserve orders and let the scheduler await recovery.
+        unavailable = {}
         while not self.stop.is_set():
             try:
                 for symbol in settings['symbols']:
@@ -431,11 +465,13 @@ class Context:
                     try:
                         self.service.prices.get(symbol, settings['allow_daily_reference'])
                     except ValueError as exc:
-                        async with locks[symbol]:
-                            await cleanup(self.service, self.job, symbol)
-                            self.job.update(status='waiting', message=symbol + ': ' + str(exc))
-                            self.log(self.job['message'])
-                            self.service.save()
+                        if unavailable.get(symbol) != str(exc):
+                            self.log(symbol + ': reference unavailable; existing orders retained: ' + str(exc))
+                        unavailable[symbol] = str(exc)
+                    else:
+                        if symbol in unavailable:
+                            unavailable.pop(symbol)
+                            self.log(symbol + ': reference recovered; current grid can be revalidated')
                 await self.sleep(1)
             except Exception as exc:
                 self.watchdog_error = str(exc)

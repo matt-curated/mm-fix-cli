@@ -15,7 +15,7 @@ const ms=x=>x===null||x===undefined?'—':number(Number(x).toFixed(2),2)+' ms';
 const badge=(text,kind='')=>`<span class="badge ${kind}">${esc(text)}</span>`;
 const opBadge=o=>badge(o.phase==='rejected'?'Rejected':o.status,o.status==='completed'?'good':['failed','unknown'].includes(o.status)?'bad':['queued','running'].includes(o.status)?'wait':'');
 function toast(text,error=false){$('toast').textContent=text;$('toast').className=error?'error':'';$('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('toast').hidden=true,error?10000:5000);}
-function navigate(name){page=name;location.hash=name;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+name));document.querySelectorAll('.nav').forEach(x=>x.classList.toggle('active',x.dataset.page===name));}
+function navigate(name){page=name;location.hash=name;document.querySelectorAll('.page').forEach(x=>x.classList.toggle('active',x.id==='page-'+name));document.querySelectorAll('.nav').forEach(x=>x.classList.toggle('active',x.dataset.page===name));syncAckPanel();}
 function renderLogin(){const required=!!state.login_required;$('login-panel').hidden=!required;$('workspace').hidden=required;$('main-navigation').hidden=required;if(required){$('connect').disabled=true;$('connect').textContent='Sign in';$('account').textContent='Not signed in';$('refresh').disabled=true;$('connection-note').textContent='Sign in with your master key.';$('footer-status').textContent='Local login required.';}return required;}
 function clearLoginSecrets(){$('login-master-key').value='';}
 async function submitLogin(){
@@ -37,12 +37,19 @@ async function request(kind,payload={}){const id=crypto.randomUUID();let respons
 async function guarded(fn){try{return await fn();}catch(e){toast(e.message||String(e),true);}}
 async function refresh(){if(polling)return;polling=true;try{const r=await fetch('/api/state');if(!r.ok)throw Error('Local server is unavailable. Reload this page to reconnect.');state=await r.json();render();for(const [id,p]of pending){const op=state.operations.find(o=>o.id===id);if(op&&!['queued','running'].includes(op.status)){pending.delete(id);if(op.status==='completed')p.resolve(op);else p.reject(Error(op.error||op.status));}}}catch(e){$('footer-status').textContent=e.message;}finally{polling=false;}}
 function chooseMarket(symbol){selected=symbol;$('order-symbol').value=symbol;renderMarkets();renderBook();updateOrderEstimate();}
-function render(){if(renderLogin())return;const connected=!!state.connected;$('connect').textContent=connected?'Connected':'Connect';$('connect').disabled=connected||state.operations.some(o=>o.kind==='connect'&&['queued','running'].includes(o.status));$('refresh').disabled=!connected;$('account').textContent=state.account?((state.account.sender_comp_id||'Configured account')+' / #'+(state.account.mm_id??'—')):'Not signed in';$('wallet-address').textContent=state.account?.evm||'—';$('sessions').innerHTML=['OE','MD','DC'].map(x=>`<span><i class="dot ${state.sessions?.[x]?'':'off'}"></i>${x}</span>`).join('');$('connection-note').textContent=state.error||state.refresh_error||(connected?'Authenticated · Shared FIX session':'Your keys stay on this computer.');$('connection-note').classList.toggle('red',!!(state.error||state.refresh_error));$('footer-status').textContent=state.last_refresh?'Account refreshed '+localTime(state.last_refresh):'Ready when you are.';
+function render(){syncAckPanel();if(renderLogin())return;const connected=!!state.connected;$('connect').textContent=connected?'Connected':'Connect';$('connect').disabled=connected||state.operations.some(o=>o.kind==='connect'&&['queued','running'].includes(o.status));$('refresh').disabled=!connected;$('account').textContent=state.account?((state.account.sender_comp_id||'Configured account')+' / #'+(state.account.mm_id??'—')):'Not signed in';$('wallet-address').textContent=state.account?.evm||'—';$('sessions').innerHTML=['OE','MD','DC'].map(x=>`<span><i class="dot ${state.sessions?.[x]?'':'off'}"></i>${x}</span>`).join('');$('connection-note').textContent=state.error||state.refresh_error||(connected?'Authenticated · Shared FIX session':'Your keys stay on this computer.');$('connection-note').classList.toggle('red',!!(state.error||state.refresh_error));$('footer-status').textContent=state.last_refresh?'Account refreshed '+localTime(state.last_refresh):'Ready when you are.';
  const key=state.markets.map(m=>m.symbol).join('|');if(key!==marketKey){marketKey=key;const apps=[...new Set(state.markets.flatMap(m=>m.apps))].sort();for(const id of ['app-filter','strategy-app']){const value=$(id).value;$(id).innerHTML='<option value="">All Curated apps</option>'+apps.map(a=>`<option>${esc(a)}</option>`).join('');$(id).value=value;}$('order-symbol').innerHTML=state.markets.map(m=>`<option value="${esc(m.symbol)}">${esc(pair(m.symbol))}</option>`).join('');if(!state.markets.some(m=>m.symbol===selected)&&state.markets.length)selected=state.markets[0].symbol;$('order-symbol').value=selected;renderStrategyMarkets();}
  const ak=state.balances.map(b=>b.token).join('|');if(ak!==assetKey){assetKey=ak;const value=$('transfer-token').value;$('transfer-token').innerHTML=state.balances.map(b=>`<option value="${esc(b.token)}">${esc(b.symbol)}</option>`).join('');$('transfer-token').value=state.balances.some(b=>b.token===value)?value:state.balances.find(b=>b.symbol==='EUR')?.token||state.balances[0]?.token||'';}
  const pk=Object.keys(state.profiles).join('|');if(pk!==profileKey){profileKey=pk;$('profile-select').innerHTML='<option value="">Saved profiles</option>'+Object.keys(state.profiles).map(x=>`<option>${esc(x)}</option>`).join('');}
  $('place-order').disabled=orderBusy||!connected||state.operations.some(o=>o.kind==='order'&&['queued','running','unknown'].includes(o.status));renderMarkets();renderBook();renderOrders();renderAssets();renderTransfers();renderJobs();renderSources();renderActivity();updateTransferAvailable();
- const acks=state.operations.filter(o=>o.kind==='order'&&o.ack_ms!=null),latest=acks.at(-1);$('latest-latency').innerHTML=latest?`${number(latest.ack_ms.toFixed(2),2)}<small> ms</small>`:'—<small> ms</small>';const values=acks.map(o=>o.ack_ms).sort((a,b)=>a-b),pct=p=>values.length?values[Math.max(0,Math.ceil(p*values.length)-1)]:null;$('metric-last').textContent=ms(latest?.ack_ms);$('metric-p50').textContent=ms(pct(.5));$('metric-p95').textContent=ms(pct(.95));$('metric-count').textContent=values.length;
+ const acks=state.operations.filter(o=>o.kind==='order'&&o.ack_ms!=null),latest=acks.at(-1);
+ $('latest-latency').innerHTML=latest?`${number(latest.ack_ms.toFixed(2),2)}<small> ms</small>`:'—<small> ms</small>';
+ // The history strip covers recent account orders, independent of the run charts.
+ const values=acks.map(o=>o.ack_ms).sort((a,b)=>a-b),n=values.length;
+ $('metric-last').textContent=ms(latest?.ack_ms);
+ $('metric-p50').textContent=ms(n?(values[Math.floor((n-1)/2)]+values[Math.floor(n/2)])/2:null);
+ $('metric-p95').textContent=ms(n?values[Math.ceil(n*.95)-1]:null);
+ $('metric-count').textContent=number(n,0);
 }
 function renderMarkets(){const search=$('market-search').value.toLowerCase(),app=$('app-filter').value;const rows=state.markets.filter(m=>(!app||m.apps.includes(app))&&m.symbol.includes(search.replace('/','_').replace(/ /g,'')));$('market-count').textContent=rows.length;$('market-list').innerHTML=rows.map(m=>`<button class="market-row ${m.symbol===selected?'active':''}" data-market="${esc(m.symbol)}"><span><strong>${esc(pair(m.symbol))}</strong><small>${esc(m.apps.join(' · '))}</small></span><span class="market-bid">${esc(number(m.bid,6))}</span></button>`).join('')||'<div class="empty">No markets to show.</div>';}
 function renderBook(){const m=state.markets.find(x=>x.symbol===selected);if(!m)return;$('selected-pair').textContent=pair(m.symbol);$('market-meta').textContent=`Tick ${m.tick} · Lot ${m.lot} · ${m.apps.join(' / ')}`;$('book-freshness').textContent=m.book_age_ms==null?'No feed':m.book_age_ms<20000?'● Live':'Stale';$('price-unit').textContent=m.quote_symbol;$('quantity-unit').textContent=m.base_symbol;const render=(rows,id,reverse)=>{const max=Math.max(...rows.map(x=>Number(x[1])),1);const list=reverse?[...rows].reverse():rows;$(id).innerHTML=list.length?list.map(([p,q])=>`<div class="book-row" data-price="${esc(p)}"><i class="bar" data-width="${Math.round(Number(q)/max*80)}"></i><span>${esc(number(p,8))}</span><span>${esc(number(q,8))}</span><span>${esc(number((Number(p)*Number(q)).toFixed(2),2))}</span></div>`).join(''):'<div class="empty">No resting orders</div>';$(id).querySelectorAll('[data-width]').forEach(x=>x.style.width=x.dataset.width+'%');};render(m.asks,'asks',true);render(m.bids,'bids',false);if(m.bid&&m.ask){const mid=(Number(m.bid)+Number(m.ask))/2;$('mid').textContent=number(mid.toFixed(8),8);$('spread').textContent=`Spread ${((Number(m.ask)-Number(m.bid))/mid*10000).toFixed(1)} bps`;}else{$('mid').textContent='—';$('spread').textContent='No two-sided book';}}
@@ -55,8 +62,19 @@ function renderStrategyMarkets(){const app=$('strategy-app').value;$('strategy-m
 const defaultBands=[{percent:'0.1',bid_target:'10000',ask_target:'10000'},{percent:'0.5',bid_target:'50000',ask_target:'50000'},{percent:'2',bid_target:'100000',ask_target:'100000'}];
 function readBands(){return [...$('depth-bands').querySelectorAll('.band-row')].map(row=>Object.fromEntries([...row.querySelectorAll('input')].map(x=>[x.dataset.field,x.value])));}
 function renderBands(bands){$('depth-bands').innerHTML=bands.map((b,i)=>`<div class="band-row"><input aria-label="Band ${i+1} distance percent" data-field="percent" inputmode="decimal" value="${esc(b.percent)}" required><input aria-label="Band ${i+1} bid target" data-field="bid_target" inputmode="decimal" value="${esc(b.bid_target)}" required><input aria-label="Band ${i+1} ask target" data-field="ask_target" inputmode="decimal" value="${esc(b.ask_target)}" required><button type="button" class="link remove-band" aria-label="Remove band ${i+1}" data-remove-band="${i}">×</button></div>`).join('');updateTarget();}
+// A running older Python server can serve newer static files before it restarts.
+let defaultInFlight=0;
+function configureMakerWindow(bootstrap){
+ const uncapped=bootstrap.uncapped_maker===true;
+ defaultInFlight=uncapped?0:32;
+ const input=$('max-in-flight'),hint=$('in-flight-hint')||input.nextElementSibling;
+ input.min=uncapped?'0':'1';
+ input.value=defaultInFlight;
+ if(hint)hint.textContent=uncapped?'0 removes the local limit on orders and cancels awaiting a reply. Enter a positive number to set a limit. Venue rate limits still apply.':'This server requires a positive limit. Restart the updated server and reload to use 0.';
+}
+function inFlightLimit(value){return value>0?Number(value):defaultInFlight;}
 function settings(){return {script:$('script').value,name:$('strategy-name').value,symbols:[...selectedMarkets],bands:readBands(),depth_model:'every_tick_bands_v2',reference_mode:'external',allow_daily_reference:$('allow-daily').checked,refresh_seconds:Number($('refresh-seconds').value),max_in_flight:Number($('max-in-flight').value)};}
-function loadSettings(p){if(!p.bands||p.reference_mode!=='external'){toast('Legacy profile: its level-based depth and book/fixed prices have not been loaded. Configure percentage bands and save a new profile.',true);return false;}invalidatePreview();for(const [id,key]of [['script','script'],['refresh-seconds','refresh_seconds']])if(p[key]!=null)$(id).value=p[key];$('max-in-flight').value=p.max_in_flight??32;selectedMarkets.clear();p.symbols.forEach(s=>selectedMarkets.add(s));$('allow-daily').checked=!!p.allow_daily_reference;renderBands(p.bands);renderStrategyMarkets();renderSources();return true;}
+function loadSettings(p){if(!p.bands||p.reference_mode!=='external'){toast('Legacy profile: its level-based depth and book/fixed prices have not been loaded. Configure percentage bands and save a new profile.',true);return false;}invalidatePreview();for(const [id,key]of [['script','script'],['refresh-seconds','refresh_seconds']])if(p[key]!=null)$(id).value=p[key];$('max-in-flight').value=inFlightLimit(p.max_in_flight);selectedMarkets.clear();p.symbols.forEach(s=>selectedMarkets.add(s));$('allow-daily').checked=!!p.allow_daily_reference;renderBands(p.bands);renderStrategyMarkets();renderSources();return true;}
 function updateTarget(){const b=readBands().at(-1);$('depth-target').textContent=b?'Outer minimum per market: bid '+number(b.bid_target,2)+' / ask '+number(b.ask_target,2)+' · quote currency':'';}
 function bandTable(bands,planned=false,neutral=false){
  const tickCounts=bands.some(b=>b.bid_full_ticks!=null||b.ask_full_ticks!=null);
@@ -76,10 +94,27 @@ function marketDepthCard(job,symbol,d){
 function jobControls(job){
  const id=esc(job.id),active=activeJobs.has(job.status),stateBusy=['pausing','cancelling','mass_cancelling','stopping'].includes(job.status),busy=stateBusy||jobRequests.has(job.id),connected=!!state.connected;
  if(job.settings.script==='market_monitor')return active?`<div class="job-controls"><button class="secondary small" data-stop-job="${id}" ${busy?'disabled':''}>${job.status==='stopping'?'Stopping…':'Stop monitor'}</button></div>`:'';
- const modern=job.settings.depth_model==='every_tick_bands_v2',canPause=modern&&quotingJobs.has(job.status)&&!busy,canResume=modern&&job.status==='paused'&&!busy,canStop=active&&!busy,canCancel=active&&!busy&&connected;
- const pauseWhy=!active?'This run has ended; Run again loads its settings.':job.status==='paused'?'This run is already paused.':!modern?'Pause is supported by event-driven runs. Stop this legacy run first.':busy?'Wait for the current control to finish.':'Pause new quoting and retain existing orders.';
- const resumeWhy=!active?'Ended runs cannot resume; Run again loads settings for a new run.':job.status!=='paused'?'Pause this run before resuming it.':busy?'Wait for the current control to finish.':!connected?'Resume this run; quoting waits for connection recovery and reconciliation.':'Continue the paused run from current OE state.';
- return `<div class="job-controls"><button class="secondary small" data-pause-job="${id}" title="${esc(pauseWhy)}" ${canPause?'':'disabled'}>${job.status==='pausing'?'Pausing…':'Pause quoting'}</button><button class="secondary small" data-resume-job="${id}" title="${esc(resumeWhy)}" ${canResume?'':'disabled'}>Resume</button><button class="danger" data-stop-job="${id}" title="Stop new quoting and cancel only this run’s orders. Cleanup needs a working connection." ${canStop?'':'disabled'}>${job.status==='stopping'?'Stopping…':'Stop & cancel'}</button><button class="danger mass-cancel-button" data-mass-cancel-job="${id}" title="Review cancellation of all account orders in this script’s markets, including manual orders." ${connected&&!busy?'':'disabled'}>${job.status==='mass_cancelling'?'Mass cancelling…':'Stop & mass cancel'}</button><button class="danger mass-cancel-button" data-mass-restart-job="${id}" title="Review server mass cancellation in this script’s markets, then start a new run with the same settings after verification." ${connected&&!busy?'':'disabled'}>Mass cancel &amp; run again</button><button class="link owned-cancel-button" data-cancel-job-orders="${id}" title="Per-order cancellation: remove only this script’s orders and leave quoting paused." ${canCancel?'':'disabled'}>${job.status==='cancelling'?'Cancelling…':'Cancel owned orders'}</button>${!active?`<button class="secondary small" data-run-again-job="${id}">Run again</button>`:''}${['interrupted','cleanup_required'].includes(job.status)?`<button class="danger" data-cleanup-job="${id}" ${busy||!connected?'disabled':''}>Clean up owned orders</button>`:''}</div><p class="job-control-help">${!active?'This run has ended. Pause and Resume are unavailable; Run again loads its settings without starting it. ':''}Pause keeps orders. Pause, Resume and Stop remain available while disconnected; Resume waits for recovery, and Stop may still require order cleanup. Mass cancel reviews all account orders in the selected markets, including manual and other-client orders. Mass cancel &amp; run again starts a new run with the same settings after verification. Cancel owned orders uses per-order cancellation and leaves this run paused.</p>`;
+ const restart=`<button class="danger mass-cancel-button" data-mass-restart-job="${id}" title="Review server mass cancellation in this script’s markets, then start a new run with the same settings after verification." ${connected&&!busy?'':'disabled'}>Mass cancel &amp; run again</button>`;
+ if(!active){
+  const cleanup=['interrupted','cleanup_required'].includes(job.status)
+   ?`<button class="danger" data-cleanup-job="${id}" ${busy||!connected?'disabled':''}>Clean up owned orders</button>`:'';
+  return `<div class="job-controls">
+   <button class="secondary small" data-run-again-job="${id}">Run again</button>
+   ${restart}${cleanup}
+  </div><p class="job-control-help">Run again loads settings for editing. Mass cancel &amp; run again cancels all account orders in these markets after confirmation, then starts a new run.</p>`;
+ }
+ const modern=job.settings.depth_model==='every_tick_bands_v2';
+ const canPause=modern&&quotingJobs.has(job.status)&&!busy,canResume=modern&&job.status==='paused'&&!busy;
+ const pauseWhy=job.status==='paused'?'This run is already paused.':!modern?'Pause is supported by event-driven runs. Stop this legacy run first.':busy?'Wait for the current control to finish.':'Pause new quoting and retain existing orders.';
+ const resumeWhy=job.status!=='paused'?'Pause this run before resuming it.':busy?'Wait for the current control to finish.':!connected?'Resume this run once the connection recovers and reconciliation completes.':'Continue the paused run from current OE state.';
+ return `<div class="job-controls">
+  <button class="secondary small" data-pause-job="${id}" title="${esc(pauseWhy)}" ${canPause?'':'disabled'}>${job.status==='pausing'?'Pausing…':'Pause quoting'}</button>
+  <button class="secondary small" data-resume-job="${id}" title="${esc(resumeWhy)}" ${canResume?'':'disabled'}>Resume</button>
+  <button class="danger" data-stop-job="${id}" title="Stop new quoting and cancel only this run’s orders. Cleanup needs a working connection." ${busy?'disabled':''}>${job.status==='stopping'?'Stopping…':'Stop & cancel'}</button>
+  <button class="danger mass-cancel-button" data-mass-cancel-job="${id}" title="Review cancellation of all account orders in this script’s markets, including manual orders." ${connected&&!busy?'':'disabled'}>${job.status==='mass_cancelling'?'Mass cancelling…':'Stop & mass cancel'}</button>
+  ${restart}
+  <button class="link owned-cancel-button" data-cancel-job-orders="${id}" title="Per-order cancellation: remove only this script’s orders and leave quoting paused." ${connected&&!busy?'':'disabled'}>${job.status==='cancelling'?'Cancelling…':'Cancel owned orders'}</button>
+ </div><p class="job-control-help">Pause keeps orders. Pause, Resume and Stop remain available while disconnected. Resume waits for recovery, and Stop may still require order cleanup. Mass cancel reviews all account orders in the selected markets, including manual and other-client orders. Mass cancel &amp; run again starts a new run with the same settings after verification. Cancel owned orders uses per-order cancellation and leaves this run paused.</p>`;
 }
 
 async function runJobAction(kind,jobId){
@@ -127,10 +162,14 @@ function endJobInteraction(event){
 }
 function jobRequestStats(j){
  if(j.settings.script!=='depth_maker')return '';
- const limit=j.settings.max_in_flight;
- return `<div title="Submitted requests awaiting a response; open orders are not limited."><span>IN FLIGHT</span><strong>${esc(number(j.in_flight_count,0))}${limit!=null?' / '+esc(number(limit,0)):''}</strong></div><div title="Highest number of requests awaiting responses during this run."><span>PEAK IN FLIGHT</span><strong>${esc(number(j.peak_in_flight,0))}</strong></div>`;
+ const limit=inFlightLimit(j.settings.max_in_flight);
+ return `<div title="Order and cancel requests awaiting a response."><span>IN FLIGHT${limit>0?'':' · NO LOCAL CAP'}</span><strong>${esc(number(j.in_flight_count,0))}${limit>0?' / '+esc(number(limit,0)):''}</strong></div><div title="Highest number of requests awaiting responses during this run."><span>PEAK IN FLIGHT</span><strong>${esc(number(j.peak_in_flight,0))}</strong></div>`;
+}
+function activeMaker(jobId){
+ return state.jobs.some(job=>job.id===jobId&&job.settings.script==='depth_maker'&&activeJobs.has(job.status));
 }
 function renderJobs(){
+ if(massPreview?.after==='stop'&&!activeMaker(massPreview.job_id))closeMassPreview();
  const expanded=new Set([...$('jobs-list').querySelectorAll('details[data-job-markets][open]')].map(e=>e.dataset.jobMarkets));
  const jobs=state.jobs.slice().reverse();$('running-count').textContent=jobs.filter(j=>quotingJobs.has(j.status)).length;$('job-count').textContent=jobs.length+' runs';
  const markup=jobs.map(j=>{
@@ -145,10 +184,11 @@ function renderJobs(){
 function discardMassPreview(){massPreview=null;clearTimeout(massExpireTimer);}
 function closeMassPreview(){discardMassPreview();$('mass-cancel-dialog').close();}
 async function previewMassCancel(jobId,after='stop'){
- if(jobRequests.has(jobId))return;
+ if(jobRequests.has(jobId)||(after==='stop'&&!activeMaker(jobId)))return;
  jobRequests.add(jobId);renderJobs();
  try{
   const op=await request('script_mass_cancel_preview',{job_id:jobId,after}),p=op.result;
+  if(after==='stop'&&!activeMaker(jobId))return;
   if(!p?.ticket||!Array.isArray(p.markets)||!p.markets.length)throw Error('The server did not return a valid market scope for mass cancellation.');
   if((p.after||'stop')!==after)throw Error('The server did not confirm the requested action after mass cancellation.');
   discardMassPreview();massPreview={ticket:p.ticket,job_id:jobId,after};
@@ -156,7 +196,7 @@ async function previewMassCancel(jobId,after='stop'){
   const restarting=after==='restart';
   $('mass-cancel-title').textContent=restarting?'Review mass cancel & run again':'Review stop & mass cancel';
   $('confirm-mass-cancel').textContent=restarting?'Confirm mass cancel & run again':'Confirm stop & mass cancel';
-  $('mass-cancel-body').innerHTML=`<p><strong>${esc(job?.name||'Selected script')}</strong></p><div class="mass-cancel-scope"><strong>All account orders in these ${markets.length} markets will be cancelled.</strong><p>This includes this script’s orders, manual orders and orders from other scripts or clients in the same markets. Other markets are outside this request. The selected script will stop.</p>${restarting?'<p><strong>Only after the server verifies that these markets have no remaining account orders, a new run will start with this script’s same saved settings.</strong> It will place new orders. Other affected local makers remain paused.</p>':''}</div><div class="mass-cancel-counts"><div><span>Orders in scope</span><strong>${esc(number(p.total_orders,0))}</strong></div><div><span>This script</span><strong>${esc(number(p.script_orders,0))}</strong></div><div><span>Manual / other orders</span><strong>${esc(number(p.other_orders,0))}</strong></div></div><div class="mass-cancel-markets">${markets.map(m=>`<span>${esc(pair(m))}</span>`).join('')}</div>${p.scope_description?`<p class="sub">${esc(p.scope_description)}</p>`:''}<p class="sub">Server mass cancellation uses FIX MsgType (35)=q. Counts reflect the preview; orders in these markets may change before confirmation.</p>`;
+  $('mass-cancel-body').innerHTML=`<p><strong>${esc(job?.name||'Selected script')}</strong></p><div class="mass-cancel-scope"><strong>All account orders in these ${markets.length} markets will be cancelled.</strong><p>This includes this script’s orders, manual orders and orders from other scripts or clients in the same markets. Other markets are outside this request.${activeMaker(jobId)?' The selected script will stop.':''}</p>${restarting?'<p><strong>Only after the server verifies that these markets have no remaining account orders, a new run will start with this script’s same saved settings.</strong> It will place new orders. Other affected local makers remain paused.</p>':''}</div><div class="mass-cancel-counts"><div><span>Orders in scope</span><strong>${esc(number(p.total_orders,0))}</strong></div><div><span>This script</span><strong>${esc(number(p.script_orders,0))}</strong></div><div><span>Manual / other orders</span><strong>${esc(number(p.other_orders,0))}</strong></div></div><div class="mass-cancel-markets">${markets.map(m=>`<span>${esc(pair(m))}</span>`).join('')}</div>${p.scope_description?`<p class="sub">${esc(p.scope_description)}</p>`:''}<p class="sub">Server mass cancellation uses FIX MsgType (35)=q. Counts reflect the preview; orders in these markets may change before confirmation.</p>`;
   $('mass-cancel-status').textContent='Review expires in '+seconds+' seconds.';
   $('confirm-mass-cancel').disabled=false;$('keep-mass-cancel').textContent='Keep orders';
   $('mass-cancel-dialog').showModal();
@@ -166,6 +206,7 @@ async function previewMassCancel(jobId,after='stop'){
 }
 async function confirmMassCancel(){
  if(!massPreview)return;
+ if(massPreview.after==='stop'&&!activeMaker(massPreview.job_id))return closeMassPreview();
  const p=massPreview;discardMassPreview();jobRequests.add(p.job_id);renderJobs();
  $('confirm-mass-cancel').disabled=true;$('keep-mass-cancel').textContent='Close';$('mass-cancel-status').textContent=p.after==='restart'?'Stopping the script and verifying server mass cancellation before starting a new run…':'Stopping the script and waiting for server cancellation acknowledgements…';
  try{
@@ -196,8 +237,9 @@ function previewMarket(m){
 }
 function previewSendPolicy(p){
  const inFlight=p.max_in_flight??Number($('max-in-flight').value),rate=p.application_messages_per_second;
- const concurrency=`up to ${esc(number(inFlight,0))} requests awaiting responses`;
- const policy=rate===0?`No local send-rate cap · ${concurrency}. Venue rate limits still apply.`:rate>0?`Local send rate: ${esc(number(rate,2))} messages/sec · ${concurrency}. Venue rate limits still apply.`:`Concurrent submission · ${concurrency}.`;
+ const concurrency=inFlight>0?`up to ${esc(number(inFlight,0))} requests awaiting responses`:'no local cap on requests awaiting responses';
+ const pacing=rate===0?'No local send-rate cap':rate>0?`Local send rate of ${esc(number(rate,2))} messages/sec`:'Concurrent submission';
+ const policy=(rate===0&&inFlight===0?'No local limits on send rate or requests awaiting responses':`${pacing} · ${concurrency}`)+'. Venue rate limits still apply.';
  return `<p class="sub">${policy}</p>`+(rate>0&&p.estimated_build_seconds!=null?`<p class="sub">Minimum initial placement time: ${esc(durationText(p.estimated_build_seconds))}. Response latency, other requests and repricing can add time.</p>`:'');
 }
 function renderDepthPreview(p){
@@ -213,6 +255,271 @@ function renderActivity(){const filter=$('activity-filter').value;const rows=sta
 function updateOrderEstimate(){const market=state.markets.find(m=>m.symbol===selected),n=Number($('order-price').value)*Number($('order-quantity').value);$('order-notional').textContent=Number.isFinite(n)&&n>0?number(n.toFixed(8),8)+' '+(market?.quote_symbol||''):'—';}
 function setSide(value){side=value;document.querySelectorAll('[data-side]').forEach(b=>b.classList.toggle('selected',b.dataset.side===side));$('place-order').textContent='Place '+side+' order';$('place-order').classList.toggle('sell-button',side==='sell');}
 function setDirection(value){direction=value;document.querySelectorAll('[data-direction]').forEach(b=>b.classList.toggle('selected',b.dataset.direction===value));$('transfer-from').textContent=value==='deposit'?'Wallet':'Trading account';$('transfer-to').textContent=value==='deposit'?'Trading account':'Wallet';$('transfer-preview').hidden=true;updateTransferAvailable();}
+// ACKs are aggregated by the service. Never derive run totals from chart points
+// or from the dashboard's bounded list of operations.
+const ackMetrics={mean_ms:'Mean latency',median_ms:'Median latency',p95_ms:'P95 latency',count:'Total ACKs'};
+const ackDefinitions={
+ all:'Each timed FIX response counts once, including rejects.',
+ accepted:'Charts count only timed FIX responses that accepted a request.',
+ rejected:'Charts count only timed FIX responses that rejected a request.',
+};
+const ackStamp=new Intl.DateTimeFormat('en-GB',{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit',second:'2-digit'});
+const ackScaleLabel=new Intl.NumberFormat('en-US',{notation:'compact',maximumSignificantDigits:3});
+let ackEnabled=false,ackViewer=false,ackOptions='',ackQuery='',ackRequest,ackTimer,ackSeries,ackCursor;
+
+function setupAckPanel(bootstrap){
+ if(bootstrap.ack_stats!==true)return;
+ ackEnabled=true;
+ $('ack-panel').hidden=false;
+ $('ack-charts').innerHTML=Object.entries(ackMetrics).map(([metric,label])=>
+  '<div class="ack-card"><h3>'+label+'</h3><strong id="ack-total-'+metric+'"></strong>'+
+  '<div class="ack-plot"><div class="ack-scale" aria-hidden="true"></div>'+
+  '<canvas id="ack-'+metric+'" tabindex="0" aria-label="'+label+' per interval" aria-describedby="ack-readout"></canvas>'+
+  '<i hidden></i></div><div class="ack-axis" aria-hidden="true"></div></div>'
+ ).join('');
+ for(const metric of Object.keys(ackMetrics)){
+  const canvas=$('ack-'+metric);
+  canvas.onpointermove=canvas.onpointerdown=e=>{
+   if(!ackSeries)return;
+   const box=canvas.getBoundingClientRect();
+   showAckBucket(Math.floor((e.clientX-box.left)/box.width*ackSeries.span/ackSeries.step));
+  };
+  canvas.onpointerleave=e=>{if(e.pointerType!=='touch')showAckBucket(null);};
+  canvas.onblur=()=>showAckBucket(null);
+  canvas.onkeydown=e=>{
+   if(!ackSeries)return;
+   const last=ackSeries.last,index=ackCursor??last;
+   const targets={ArrowLeft:index-1,ArrowRight:index+1,Home:0,End:last,Escape:null};
+   if(Object.hasOwn(targets,e.key)){e.preventDefault();showAckBucket(targets[e.key]);}
+  };
+ }
+ for(const id of ['ack-job','ack-scope','ack-outcome','ack-interval'])$(id).onchange=syncAckPanel;
+ $('ack-refresh').onclick=()=>{
+  if(ackViewer)refreshAckJobs();
+  ackQuery='';
+  syncAckPanel();
+ };
+ document.addEventListener('visibilitychange',syncAckPanel);
+ if(typeof ResizeObserver!=='undefined')new ResizeObserver(drawAckCharts).observe($('ack-charts'));
+ else window.addEventListener('resize',drawAckCharts);
+}
+
+function ackStatus(message){
+ $('ack-status').textContent=message;
+ $('ack-status').hidden=!message;
+}
+function syncAckPanel(){
+ if(!ackEnabled)return;
+ const visible=page==='activity'&&!document.hidden&&!state.login_required;
+ const runs=visible?state.jobs.filter(j=>ackViewer||j.settings?.script==='depth_maker').reverse():[];
+ const jobSelect=$('ack-job');
+ if(visible){
+  const latest=runs.find(j=>quotingJobs.has(j.status))||runs.find(j=>activeJobs.has(j.status))||runs[0];
+  const label=j=>esc(j.name)+' · '+esc(j.id.slice(0,8))+' · '+esc(j.status);
+  const options=latest?'<option value="">Follow latest · '+label(latest)+'</option>'+
+   runs.map(j=>'<option value="'+esc(j.id)+'">'+label(j)+'</option>').join(''):'<option value="">No maker runs</option>';
+  if(options!==ackOptions){
+   const selected=jobSelect.value;
+   jobSelect.innerHTML=ackOptions=options;
+   jobSelect.value=runs.some(j=>j.id===selected)?selected:'';
+   jobSelect.disabled=!latest;
+  }
+  const job=runs.find(j=>j.id===jobSelect.value)||latest;
+  if(job){
+   const active=activeJobs.has(job.status);
+   const params=new URLSearchParams({job_id:job.id,scope:$('ack-scope').value,outcome:$('ack-outcome').value,interval:$('ack-interval').value});
+   const key=params.toString()+'|'+active;
+   if(key===ackQuery)return;
+   resetAckPanel();
+   ackQuery=key;
+   ackStatus('Loading run statistics…');
+   return fetchAckStats(params,active);
+  }
+  ackStatus(ackViewer?'No saved maker runs.':'Start a maker run to track FIX acknowledgements.');
+ }
+ if(ackQuery)resetAckPanel();
+}
+function resetAckPanel(){
+ clearTimeout(ackTimer);
+ ackRequest?.abort();
+ ackRequest=ackSeries=ackCursor=null;
+ ackQuery='';
+ $('ack-refresh').disabled=false;
+ $('ack-range').textContent='';
+ $('ack-breakdown').hidden=$('ack-charts').hidden=$('ack-foot').hidden=true;
+}
+
+async function fetchAckStats(params,active){
+ if(page!=='activity'||document.hidden||state.login_required)return;
+ const request=ackRequest=new AbortController();
+ $('ack-refresh').disabled=true;
+ const timeout=setTimeout(()=>request.abort(),30000);
+ let retry=active;
+ try{
+  const response=await fetch('/api/ack-stats?'+params,{signal:request.signal,cache:'no-store'});
+  if(response.status===400){
+   const error=await response.json();
+   if(request!==ackRequest)return;
+   ackStatus(error.error||'Statistics unavailable for this selection.');
+   retry=false;
+   return;
+  }
+  if(!response.ok)throw Error();
+  const stats=await response.json();
+  if(request!==ackRequest)return;
+  if(stats.job_id!==params.get('job_id')||stats.scope!==params.get('scope')||(stats.outcome??'all')!==params.get('outcome'))throw Error();
+  displayAckStats(stats);
+  retry=active&&!stats.ended_at;
+ }catch{
+  if(request!==ackRequest)return;
+  ackStatus(ackSeries?'Refresh failed. Showing the last snapshot while retrying.':'Run statistics unavailable. Retrying…');
+  retry=true;
+ }finally{
+  clearTimeout(timeout);
+  if(request===ackRequest){
+   $('ack-refresh').disabled=false;
+   if(retry)ackTimer=setTimeout(()=>fetchAckStats(params,active),5000);
+  }
+ }
+}
+
+function prepareAckSeries(stats){
+ const start=Date.parse(stats.started_at),end=Date.parse(stats.ended_at||stats.as_of);
+ const step=stats.interval_seconds*1000,span=Math.max(1,end-start);
+ if(!Number.isFinite(span)||!(step>0))throw Error('Invalid ACK time range');
+ const peaks={mean_ms:0,median_ms:0,p95_ms:0,count:0},points=new Map();
+ for(const bucket of stats.buckets){
+  if(!bucket.count)continue;
+  const index=Math.round((Date.parse(bucket.start)-start)/step);
+  points.set(index,bucket);
+  for(const metric in peaks)peaks[metric]=Math.max(peaks[metric],bucket[metric]);
+ }
+ return {start,end,step,span,last:Math.ceil(span/step)-1,points,peaks};
+}
+
+function displayAckStats(stats){
+ const previous=ackSeries;
+ ackSeries=prepareAckSeries(stats);
+ const {start,end,step}=ackSeries;
+ if(ackCursor!=null&&previous)ackCursor=Math.floor(ackCursor*previous.step/step);
+ const duration=step%3600000===0?step/3600000+'h':step%60000===0?step/60000+'m':step/1000+'s';
+ $('ack-range').textContent=ackStamp.format(start)+' – '+ackStamp.format(end)+' local · '+duration+' intervals';
+ // The server breaks down all responses for the request type. The summary
+ // and time series below are scoped to the selected outcome.
+ $('ack-breakdown').hidden=!stats.breakdown;
+ if(stats.breakdown){
+  for(const key of ['accepted','rejected','unclassified'])$('ack-'+key).textContent=number(stats.breakdown[key]);
+  $('ack-unclassified-label').hidden=!stats.breakdown.unclassified;
+ }
+ $('ack-definition').textContent=ackDefinitions[stats.outcome??'all'];
+ for(const metric in ackMetrics){
+  $('ack-total-'+metric).textContent=metric==='count'?number(stats.summary.count):ms(stats.summary[metric]);
+ }
+ $('ack-charts').hidden=$('ack-foot').hidden=false;
+ ackStatus(stats.summary.count?'':'No timed responses for this selection.');
+ drawAckCharts();
+ showAckBucket(ackCursor);
+}
+
+// Plot each bucket over its actual time span. Empty intervals have no latency,
+// and therefore break the line, even when the server omits long empty stretches.
+function drawAckCharts(){
+ if(!ackSeries||document.hidden||page!=='activity')return;
+ const {start,end,step,span,points,peaks}=ackSeries;
+ const clock=t=>span>=86400000?ackStamp.format(t).slice(0,13):localTime(t);
+ for(const metric in ackMetrics){
+  const canvas=$('ack-'+metric),plot=canvas.parentElement;
+  const width=canvas.clientWidth,height=canvas.clientHeight;
+  if(!width||!height)continue;
+  const ratio=window.devicePixelRatio||1;
+  canvas.width=Math.round(width*ratio);
+  canvas.height=Math.round(height*ratio);
+  const ctx=canvas.getContext('2d');
+  ctx.scale(ratio,ratio);
+  const color=getComputedStyle(canvas).color,bars=metric==='count';
+  const peak=peaks[metric],ceiling=peak||1;
+  plot.firstElementChild.innerHTML=peak?[peak,bars&&peak%2?'':peak/2,0].map(n=>'<span>'+(n===''?'':ackScaleLabel.format(n))+'</span>').join(''):'';
+  const ticks=width>230&&span<86400000?[start,start+span/2,end]:[start,end];
+  plot.nextElementSibling.innerHTML=ticks.map(t=>'<span>'+clock(t)+'</span>').join('');
+  if(!points.size){
+   ctx.fillStyle='#687680';ctx.font='11px sans-serif';ctx.textAlign='center';
+   ctx.fillText('No samples',width/2,height/2);
+   continue;
+  }
+  ctx.fillStyle=ctx.strokeStyle=color;
+  ctx.lineWidth=1.7;ctx.lineJoin=ctx.lineCap='round';
+  ctx.beginPath();
+  let previous=-2;
+  for(const [index,bucket] of points){
+   const value=bucket[metric];
+   if(value==null)continue;
+   const x=index*step/span*width,right=Math.min(width,(index+1)*step/span*width);
+   const y=height-1-value/ceiling*(height-2);
+   if(bars){
+    const gap=Math.min(1,(right-x)*.07);
+    ctx.fillRect(x+gap,y,Math.max(1,right-x-2*gap),height-y);
+   }else{
+    if(index===previous+1)ctx.lineTo(x,y);
+    else ctx.moveTo(x,y);
+    ctx.lineTo(right,y);
+    previous=index;
+   }
+  }
+  if(!bars)ctx.stroke();
+ }
+}
+function showAckBucket(index){
+ if(!ackSeries)return;
+ const {points,start,end,step,span,last}=ackSeries;
+ ackCursor=index==null?null:Math.max(0,Math.min(index,last));
+ const from=start+ackCursor*step,to=Math.min(end,from+step);
+ for(const metric in ackMetrics){
+  const marker=$('ack-'+metric).nextElementSibling;
+  marker.hidden=ackCursor===null;
+  if(!marker.hidden)marker.style.left=((from-start+(to-from)/2)/span*100)+'%';
+ }
+ const row=points.get(ackCursor);
+ $('ack-readout').textContent=ackCursor===null?'Hover a plot or use ← → to inspect an interval.':
+  ackStamp.format(from)+' – '+ackStamp.format(to)+' · Mean '+ms(row?.mean_ms)+' · Median '+ms(row?.median_ms)+
+  ' · P95 '+ms(row?.p95_ms)+' · '+number(row?.count??0)+(row?.count===1?' ACK':' ACKs');
+}
+
+// A statistics-only server deliberately exposes no terminal or login endpoints.
+// Reuse the chart panel, remove all terminal forms and skip their event handlers.
+function openAckViewer(){
+ ackViewer=true;
+ $('ack-saved').hidden=false;
+ page='activity';
+ document.title='Curated · ACK performance';
+ const header=document.querySelector('header');
+ const label=document.createElement('strong');
+ label.className='badge';
+ label.textContent='Read-only';
+ header.replaceChildren(document.querySelector('.brand'),label);
+ $('workspace').replaceChildren($('ack-panel'));
+ document.body.replaceChildren(header,$('workspace'),$('toast'));
+ document.body.className='ack-viewer';
+ document.addEventListener('visibilitychange',refreshAckJobs);
+ setInterval(refreshAckJobs,5000);
+ refreshAckJobs();
+}
+async function refreshAckJobs(){
+ if(polling||document.hidden)return;
+ polling=true;
+ try{
+  const response=await fetch('/api/state',{cache:'no-store'});
+  if(!response.ok)throw Error();
+  const data=await response.json();
+  if(!Array.isArray(data.jobs))throw Error();
+  state.jobs=data.jobs;
+  $('ack-jobs-error').hidden=true;
+  syncAckPanel();
+ }catch{
+  $('ack-jobs-error').hidden=false;
+ }finally{polling=false;}
+}
+
+function bindTerminalControls(){
 document.querySelectorAll('[data-page]').forEach(b=>b.addEventListener('click',()=>navigate(b.dataset.page)));
 document.querySelectorAll('[data-side]').forEach(b=>b.addEventListener('click',()=>setSide(b.dataset.side)));
 document.querySelectorAll('[data-direction]').forEach(b=>b.addEventListener('click',()=>setDirection(b.dataset.direction)));
@@ -234,4 +541,20 @@ $('close-mass-cancel').onclick=closeMassPreview;$('keep-mass-cancel').onclick=cl
 window.addEventListener('blur',endJobInteraction);document.addEventListener('pointerdown',beginJobInteraction,true);document.addEventListener('pointerup',endJobInteraction,true);document.addEventListener('pointercancel',endJobInteraction,true);document.addEventListener('keydown',beginJobInteraction,true);document.addEventListener('keyup',endJobInteraction,true);
 document.addEventListener('click',e=>{const b=e.target.closest('button,[data-price]');if(!b)return;if(b.dataset.market)chooseMarket(b.dataset.market);if(b.dataset.price){$('order-price').value=b.dataset.price;updateOrderEstimate();}if(b.dataset.asset){$('transfer-token').value=b.dataset.asset;updateTransferAvailable();$('transfer-amount').focus();}if(b.dataset.cancel)guarded(async()=>{b.disabled=true;const o=await request('cancel',{order_id:b.dataset.cancel});toast('Cancel acknowledged · '+ms(o.ack_ms));});if(b.dataset.detail){$('detail-json').textContent=JSON.stringify(state.operations.find(x=>x.id===b.dataset.detail),null,2);$('detail-dialog').showModal();}if(b.dataset.reconcile)guarded(async()=>{await request('reconcile',{operation_id:b.dataset.reconcile});toast('Outcome reconciled.');});if(b.dataset.runAgainJob)loadRunAgain(b.dataset.runAgainJob);if(b.dataset.massCancelJob)guarded(()=>previewMassCancel(b.dataset.massCancelJob));if(b.dataset.massRestartJob)guarded(()=>previewMassCancel(b.dataset.massRestartJob,'restart'));if(b.dataset.pauseJob)guarded(()=>runJobAction('script_pause',b.dataset.pauseJob));if(b.dataset.resumeJob)guarded(()=>runJobAction('script_resume',b.dataset.resumeJob));if(b.dataset.cancelJobOrders)guarded(()=>runJobAction('script_cancel_all',b.dataset.cancelJobOrders));if(b.dataset.stopJob||b.dataset.cleanupJob)guarded(()=>runJobAction(b.dataset.stopJob?'script_stop':'script_cleanup',b.dataset.stopJob||b.dataset.cleanupJob));if(b.dataset.jobDetail){$('detail-json').textContent=JSON.stringify(state.jobs.find(x=>x.id===b.dataset.jobDetail),null,2);$('detail-dialog').showModal();}if(b.dataset.jobLogs){$('log-job').value=b.dataset.jobLogs;renderLogs();}if(b.dataset.loadJob){const j=state.jobs.find(x=>x.id===b.dataset.loadJob);if(loadSettings(j.settings))$('strategy-name').value=j.name;}});
 renderBands(defaultBands);
-(async()=>{try{const r=await fetch('/api/bootstrap');if(!r.ok)throw Error('Reload the local terminal to establish your session.');const b=await r.json();csrf=b.csrf;state.login_required=!!b.login_required;renderLogin();$('allow-daily').checked=!!b.defaults?.allow_daily_reference;navigate(['trade','funds','maker','activity'].includes(location.hash.slice(1))?location.hash.slice(1):'trade');await refresh();setInterval(refresh,1200);}catch(e){toast(e.message,true);}})();
+}
+(async()=>{
+ try{
+  const r=await fetch('/api/bootstrap');
+  if(!r.ok)throw Error('Reload the local terminal to establish your session.');
+  const b=await r.json();
+  setupAckPanel(b);
+  if(b.analytics_only===true)return openAckViewer();
+  bindTerminalControls();
+  csrf=b.csrf;configureMakerWindow(b);state.login_required=!!b.login_required;renderLogin();
+  $('allow-daily').checked=!!b.defaults?.allow_daily_reference;
+  navigate(['trade','funds','maker','activity'].includes(location.hash.slice(1))?location.hash.slice(1):'trade');
+  document.body.classList.remove('booting');
+  await refresh();
+  setInterval(refresh,1200);
+ }catch(e){toast(e.message,true);}
+})();

@@ -697,6 +697,156 @@ class EventMakerTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(h.context.stop.is_set())
         finally:await h.stop()
 
+    async def test_reference_outage_keeps_depth_discards_old_cancels_and_recovers_same_reference(self):
+        h = MakerHarness()
+        for side, price in [('buy','99'), ('sell','101')]:
+            h.acknowledge('order', dict(symbol='aaa_usdt', side=side, price=price, quantity='1'))
+        original = {row['order_id'] for row in h.open_orders('job')}
+        h.maker.review()
+        h.refs['aaa_usdt'] = D(110)
+        h.maker.review()
+        self.assertEqual(set(h.maker.states['aaa_usdt']['invalid_orders']), original)
+
+        unavailable = {'aaa_usdt'}
+        def reference(symbol, *args):
+            if symbol in unavailable:raise ValueError('Reference temporarily unavailable')
+            return h.refs[symbol]
+        h.service.prices.get = reference
+        for _ in range(3):
+            h.maker.review()
+            self.assertFalse(await h.maker.market_turn('aaa_usdt'))
+            self.assertTrue(await h.maker.market_turn('bbb_usdt'))
+            await h.maker.drain()
+        self.assertTrue(original.issubset({row['order_id'] for row in h.open_orders('job')}))
+        self.assertTrue(all(kind=='order' and payload['symbol']=='bbb_usdt' for kind,payload in h.calls))
+        self.assertFalse(h.maker.states['aaa_usdt']['invalid_orders'])
+        self.assertNotIn('aaa_usdt', h.maker.risk_cancels)
+        self.assertFalse(h.context.stop.is_set())
+        h.service.log.assert_called_once()
+        self.assertIn('retaining existing orders', h.service.log.call_args.args[1])
+
+        h.refs['aaa_usdt'] = D(100)
+        unavailable.clear()
+        h.maker.review()
+        self.assertFalse(h.maker.states['aaa_usdt']['invalid_orders'])
+        self.assertTrue(await h.maker.market_turn('aaa_usdt'))
+        await h.maker.drain()
+        h.maker.review()
+        self.assertTrue(original.issubset({row['order_id'] for row in h.open_orders('job')}))
+        self.assertTrue(all(kind=='order' for kind,_ in h.calls))
+        self.assertEqual(h.service.log.call_count, 2)
+        self.assertIn('reference recovered at 100', h.service.log.call_args.args[1])
+
+    async def test_outage_recovery_with_changed_reference_cancels_only_obsolete_prices(self):
+        h = MakerHarness(('aaa_usdt',))
+        for side, price in [('buy','99'), ('sell','101')]:
+            h.acknowledge('order', dict(symbol='aaa_usdt', side=side, price=price, quantity='1'))
+        h.maker.review()
+        h.service.prices.get = Mock(side_effect=ValueError('Reference temporarily unavailable'))
+        h.maker.review()
+        self.assertFalse(await h.maker.market_turn('aaa_usdt'))
+        self.assertEqual(len(h.open_orders('job')), 2)
+        h.refs['aaa_usdt'] = D(101)
+        h.service.prices.get = lambda symbol,*args:h.refs[symbol]
+        h.maker.review()
+        self.assertEqual(list(h.maker.states['aaa_usdt']['invalid_orders']), ['order-2'])
+        self.assertTrue(await h.maker.market_turn('aaa_usdt'))
+        await h.maker.drain()
+        self.assertEqual(h.calls, [('cancel', {'order_id':'order-2', 'cancel_reason':'reprice'})])
+        self.assertEqual([row['order_id'] for row in h.open_orders('job')], ['order-1'])
+        self.assertTrue(await h.maker.market_turn('aaa_usdt'))
+        await h.maker.drain()
+        self.assertEqual(h.calls[-1][0], 'order')
+
+    async def test_book_or_metadata_outage_retains_existing_depth(self):
+        for failure in ('missing_snapshot', 'book_error', 'missing_metadata', 'paused_market'):
+            with self.subTest(failure=failure):
+                h = MakerHarness(('aaa_usdt',))
+                h.acknowledge('order', dict(symbol='aaa_usdt', side='buy', price='99', quantity='1'))
+                h.maker.review()
+                if failure=='missing_snapshot':h.service.books['aaa_usdt'].updated = 0
+                elif failure=='book_error':h.service.book_errors['aaa_usdt'] = 'Snapshot invalid'
+                elif failure=='missing_metadata':h.service.fix.markets.pop('aaa_usdt')
+                else:h.service.fix.markets['aaa_usdt'].paused = True
+                for _ in range(2):
+                    h.maker.review()
+                    self.assertFalse(await h.maker.market_turn('aaa_usdt'))
+                self.assertEqual(h.calls, [])
+                self.assertEqual(len(h.open_orders('job')), 1)
+                self.assertFalse(h.maker.states['aaa_usdt']['invalid_orders'])
+                self.assertEqual(h.maker.states['aaa_usdt']['status'], 'reference_unavailable')
+                h.service.log.assert_called_once()
+
+    async def test_scheduled_automatic_cancel_rechecks_reference_before_execution(self):
+        for change in ('unavailable', 'now_valid'):
+            with self.subTest(change=change):
+                h = MakerHarness(('aaa_usdt',))
+                h.acknowledge('order', dict(symbol='aaa_usdt', side='buy', price='97', quantity='1'))
+                h.maker.review()
+                self.assertTrue(await h.maker.market_turn('aaa_usdt'))
+                self.assertEqual(h.maker.pending_cancels, {'order-1'})
+                if change=='unavailable':
+                    h.service.prices.get = Mock(side_effect=ValueError('Reference temporarily unavailable'))
+                else:h.refs['aaa_usdt'] = D(98)
+                await h.maker.drain()
+                self.assertEqual(h.calls, [])
+                self.assertEqual(len(h.open_orders('job')), 1)
+                self.assertFalse(h.maker.pending_cancels)
+                h.maker.review()
+                self.assertFalse(h.maker.states['aaa_usdt']['invalid_orders'])
+
+    async def test_explicit_cancel_all_still_works_during_reference_outage(self):
+        h = MakerHarness(('aaa_usdt',))
+        for side, price in [('buy','99'), ('sell','101')]:
+            h.acknowledge('order', dict(symbol='aaa_usdt', side=side, price=price, quantity='1'))
+        h.service.prices.get = Mock(side_effect=ValueError('Reference temporarily unavailable'))
+        h.start()
+        try:
+            await h.until(lambda:h.maker.states['aaa_usdt']['status']=='reference_unavailable')
+            self.assertEqual(len(h.open_orders('job')), 2)
+            result = await asyncio.wait_for(cancel_all_job(h.service, 'job'), 1)
+            self.assertEqual(result['status'], 'paused')
+            self.assertEqual(h.open_orders('job'), [])
+            self.assertEqual(len(h.calls), 2)
+            self.assertTrue(all(kind=='cancel' and 'cancel_reason' not in payload for kind,payload in h.calls))
+            self.assertFalse(h.context.stop.is_set())
+        finally:await h.stop()
+
+    async def test_order_acknowledged_during_outage_is_retained(self):
+        h = DeferredHarness(('aaa_usdt',))
+        h.maker.review()
+        self.assertTrue(await h.maker.market_turn('aaa_usdt'))
+        await h.until(lambda:len(h.responses)==1)
+        h.service.prices.get = Mock(side_effect=ValueError('Reference temporarily unavailable'))
+        h.maker.review()
+        h.responses[0].set_result(None)
+        await h.maker.drain()
+        h.maker.review()
+        self.assertFalse(await h.maker.market_turn('aaa_usdt'))
+        self.assertEqual(len(h.open_orders('job')), 1)
+        self.assertEqual([kind for kind,_ in h.calls], ['order'])
+        self.assertFalse(h.maker.states['aaa_usdt']['invalid_orders'])
+        self.assertFalse(h.maker.pending_quantities)
+
+    async def test_already_sent_cancel_settles_during_outage_without_new_cancels(self):
+        h = DeferredHarness(('aaa_usdt',))
+        for price in ('97','96'):
+            h.acknowledge('order', dict(symbol='aaa_usdt', side='buy', price=price, quantity='1'))
+        h.maker.review()
+        self.assertTrue(await h.maker.market_turn('aaa_usdt'))
+        await h.until(lambda:len(h.responses)==1)
+        h.service.prices.get = Mock(side_effect=ValueError('Reference temporarily unavailable'))
+        h.maker.review()
+        self.assertFalse(await h.maker.market_turn('aaa_usdt'))
+        h.responses[0].set_result(None)
+        await h.maker.drain()
+        h.maker.review()
+        self.assertEqual(len(h.calls), 1)
+        self.assertEqual(h.service.orders['order-1']['status'], '4')
+        self.assertEqual([row['order_id'] for row in h.open_orders('job')], ['order-2'])
+        self.assertFalse(h.maker.pending_cancels)
+        self.assertFalse(h.maker.states['aaa_usdt']['blocked_operations'])
+
     async def test_confirmed_already_closed_cancel_keeps_scheduler_and_other_markets_running(self):
         h = CancelResultHarness(terminal_confirmed=True)
         h.acknowledge('order', dict(symbol='aaa_usdt', side='buy', price='97', quantity='1'))
@@ -895,6 +1045,9 @@ class EventMakerTests(unittest.IsolatedAsyncioTestCase):
         for price in ('97', '103'):
             h.acknowledge('order', dict(symbol=h.symbols[0], side='buy', price=price, quantity='1'))
         h.maker.review()
+        # Production reference validation uses the account quantity index,
+        # including when rechecking a scheduled cancel before execution.
+        h.service.own_quantity_at = Mock(return_value=D(0))
         h.service.open_orders = Mock(side_effect=AssertionError('Unexpected inventory scan'))
         self.assertTrue(await h.maker.market_turn(h.symbols[0]))
         self.assertTrue(await h.maker.market_turn(h.symbols[0]))

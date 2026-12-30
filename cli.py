@@ -240,6 +240,97 @@ class Outgoing:
         self.turn, self.checked, self.sent = loop.create_future(), loop.create_future(), loop.create_future()
 
 
+class ReplyWaiters:
+    """Route order replies by FIX identifiers, without visiting every open request.
+
+    Each secondary index holds a bucket, not just the last request: a status
+    query's target and a request ID can coincide, and rejects must be unique.
+    """
+    def __init__(self):
+        self.active = {}
+        self.buckets = {}
+
+    def __len__(self):
+        return len(self.active)
+
+    def __iter__(self):
+        return iter(self.active.values())
+
+    def _index(self, waiter, field, value):
+        key = (waiter['role'], field, value)
+        self.buckets.setdefault(key, {})[waiter['future']] = waiter
+        waiter['indexes'].add(key)
+
+    def _unindex(self, waiter, key):
+        bucket = self.buckets[key]
+        del bucket[waiter['future']]
+        if not bucket:
+            del self.buckets[key]
+        waiter['indexes'].remove(key)
+
+    def add(self, waiter, identity):
+        role, request = waiter['role'], waiter['request']
+        kind, ref = identity
+        key = role, identity
+        old = self.active.get(key)
+        if old is not None:
+            # exchange() has checked that this earlier answer is complete.
+            # Its finally block may not have run yet.
+            self.remove(old)
+        waiter.update(key=key, indexes=set())
+        self.active[key] = waiter
+        self._index(waiter, 379, ref)
+        if kind == 'H' and request.get(11) is not None:
+            self._index(waiter, 379, request.get(11))
+        if kind in ('D', 'F', 'G') and ref is not None:
+            self._index(waiter, 11, ref)
+            # A cancel of an OCO ListID can receive ListStatus instead of
+            # an ExecutionReport. Never use a leg's repeating ClOrdID for it.
+            if kind == 'F' and request.get(41) is not None:
+                self._index(waiter, 66, request.get(41))
+        else:
+            self._index(waiter, 'collector', None)
+
+    def remove(self, waiter):
+        if self.active.get(waiter['key']) is waiter:
+            del self.active[waiter['key']]
+            for key in tuple(waiter['indexes']):
+                self._unindex(waiter, key)
+
+    def sending(self, role, request):
+        waiter = self.active.get((role, request_identity(request)))
+        if waiter is not None and waiter['request'] is request:
+            waiter['sending'] = True
+            self._index(waiter, 'transmitting', None)
+
+    def sent(self, role, request, sequence):
+        waiter = self.active.get((role, request_identity(request)))
+        if waiter is not None and waiter['request'] is request and sequence is not None:
+            self._unindex(waiter, (role, 'transmitting', None))
+            waiter['sequence'] = sequence
+            self._index(waiter, 45, str(sequence))
+
+    def lookup(self, role, field, value):
+        return self.buckets.get((role, field, value), {}).values()
+
+    def replies(self, role, msg):
+        kind = top(msg, 35)
+        if kind in ('8', '9'):
+            yield from self.lookup(role, 11, top(msg, 11))
+        elif kind == 'N':
+            yield from self.lookup(role, 66, top(msg, 66))
+        yield from self.lookup(role, 'collector', None)
+
+    def rejects(self, role, ref_id, ref_sequence):
+        if ref_id is not None:
+            yield from self.lookup(role, 379, ref_id)
+        else:
+            yield from self.lookup(role, 45, ref_sequence)
+            # A reject can arrive before send_requests() returns. Only the
+            # current wire batch may still have its sequence in QuickFIX.
+            yield from self.lookup(role, 'transmitting', None)
+
+
 class Client:
     # Sessions whose messages are handled before those already waiting on the
     # others. Only for a track() that tells an older report from a newer one:
@@ -263,7 +354,7 @@ class Client:
             raise
         self.journal_path = journal_path
         self.queue = asyncio.Queue()  # Client is constructed inside asyncio.run, including Python 3.9.
-        self.sessions, self.waiters, self.subscriptions, self.sub_names = {}, [], {}, {}
+        self.sessions, self.waiters, self.subscriptions, self.sub_names = {}, ReplyWaiters(), {}, {}
         self.markets = {}
         self.aliases, self.known_orders, self.pending_requests = {}, [], set()
         self.history = deque(maxlen=1000)
@@ -341,8 +432,10 @@ class Client:
                 waiter['rows'].append(msg)
                 waiter['future'].set_result(waiter['rows'])
             return
-        for waiter in list(self.waiters):
-            if not waiter['future'].done() and waiter['role'] == role:
+        if not self.waiters:
+            return
+        for waiter in self.waiters.replies(role, msg):
+            if not waiter['future'].done():
                 if waiter['accept'](msg):
                     waiter['rows'].append(msg)
                     if waiter['done'](waiter['rows']):
@@ -359,12 +452,12 @@ class Client:
     def reject_waiter(self, role, msg):
         """Never guess from MsgType alone, or fan one reject out to all orders."""
         ref_sequence, ref_id, ref_type = top(msg, 45), top(msg, 379), top(msg, 372)
-        if ref_sequence is None and ref_id is None:
+        if not self.waiters or (ref_sequence is None and ref_id is None):
             return None
         session = self.sessions.get(role)
         matches = []
-        for waiter in self.waiters:
-            if waiter['role'] != role or waiter['future'].done() or not waiter.get('sending'):
+        for waiter in self.waiters.rejects(role, ref_id, ref_sequence):
+            if waiter['future'].done() or not waiter.get('sending'):
                 continue
             request = waiter['request']
             kind, identity = request_identity(request)
@@ -512,15 +605,17 @@ class Client:
             if self.failure or self.closing:
                 raise Halt(self.failure or 'Client is closing')
             await self.before_send(role, request)
-            for waiter in self.waiters:
-                if waiter.get('request') is request:
-                    waiter['sending'] = True
+            if self.waiters:
+                self.waiters.sending(role, request)
             item.checked.set_result(True)
             # Cancelled from here on, it is sent all the same.
             await item.sent
         finally:
-            if item in self._outgoing:
-                self._outgoing.remove(item)
+            if item.turn.cancelled():
+                # Normal sends have already left the queue. Only cancellation
+                # before the sender picked up the request needs a search.
+                with contextlib.suppress(ValueError):
+                    self._outgoing.remove(item)
             if not item.checked.done():
                 item.checked.set_result(False)
 
@@ -562,10 +657,8 @@ class Client:
                 except Exception as exc:
                     errors.append(exc)
         for item, error in zip(items, errors):
-            if hasattr(session, 'request_sequence'):
-                for waiter in self.waiters:
-                    if waiter.get('request') is item.request:
-                        waiter['sequence'] = session.request_sequence(item.request)
+            if self.waiters and hasattr(session, 'request_sequence'):
+                self.waiters.sent(item.role, item.request, session.request_sequence(item.request))
             if item.sent.done():
                 continue
             if error is None:
@@ -578,8 +671,11 @@ class Client:
         await self.connect(role)
         future = asyncio.get_running_loop().create_future()
         identity = request_identity(request)
-        if any(w['role'] == role and request_identity(w['request']) == identity and not w['future'].done()
-               for w in self.waiters):
+        # Lightweight offline callers initialized the old collection with [].
+        if isinstance(self.waiters, list):
+            self.waiters = ReplyWaiters()
+        previous = self.waiters.active.get((role, identity))
+        if previous is not None and not previous['future'].done():
             raise CommandError('Request identity is already in flight: ' + str(identity))
         request_id = identity[1]
         mutates = request.msg_type in ('D', 'E', 'F', 'G', 'q')
@@ -587,7 +683,7 @@ class Client:
             raise CommandError('Request outcome is unresolved; reconcile before retrying: ' + str(request_id))
         waiter = {'role': role, 'future': future, 'rows': [], 'accept': accept, 'done': done,
                   'request': request, 'sending': False}
-        self.waiters.append(waiter)
+        self.waiters.add(waiter, identity)
         if mutates:
             self.pending_requests.add(request_id)
         try:

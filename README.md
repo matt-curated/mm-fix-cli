@@ -136,11 +136,13 @@ For the **main 40-market selection**, choose all markets in the GUI, uncheck **S
 - **Trade:** inspect books; submit limit orders; cancel orders; distinguish manual, script and other-client ownership.
 - **Funds:** inspect trading balances and wallet holdings; preview and confirm wallet-to-account deposits or account-to-wallet withdrawals.
 - **Market maker:** configure percentage bands, preview funding and price sources, save profiles, start and manage jobs.
-- **Activity:** inspect request results, rejections, timing and uncertain outcomes; reconcile an existing operation without blindly submitting it again.
+- **Activity** shows full-run ACK statistics and interval charts above the operation history. Inspect individual results and reconcile uncertain outcomes here.
 
 Funding uses the Desk and chain interfaces because the FIX profile has no balance or transfer API. Amounts are handled as exact decimal quantities. Transfer submission, chain finality and trading-account credit are distinct steps; an accepted pending withdrawal is not a completed transfer.
 
 ACK latency is measured from the local outbound QuickFIX callback to the correlated business response. It excludes local queueing before that callback and browser rendering; it is not a matching-engine-only measurement. Rejections retain their timing. See [GUI guide](docs/gui.md).
+
+Open **Activity → ACKs since run start** to compare cumulative mean, median, P95 and response count with four interval charts. Select a run, request type and outcome. **All responses** includes timed rejects. Choose **Accepted only** to exclude them. The panel reads full history, including earlier runs saved before the upgrade. See [ACK charts and the read-only viewer](docs/gui.md#ack-charts).
 
 ## Every-tick market maker
 
@@ -164,7 +166,9 @@ Before submission, the maker checks known opposing account orders and pending su
 
 ### Concurrent submission
 
-**In-flight requests**, default **32**, controls submitted requests awaiting replies. The maker can submit additional requests before earlier ACKs arrive and correlates responses independently. This is not a cap on total open orders. The GUI shows the current and peak in-flight counts.
+**In-flight request limit** defaults to **0**. The maker keeps sending new orders and individual cancellations without a local cap on the number awaiting replies. A positive integer sets an optional cap for that run. The GUI shows current and peak counts. Each response is matched to its request.
+
+Saved profiles keep their `max_in_flight` value, including previous settings of 32. To switch one to uncapped submission, load it, set the limit to **0** and save it. Profiles without this setting use the new default. After upgrading, restart the GUI server and reload the page to enable the new default. A server still running the previous version requires a positive value.
 
 In the shared FIX configuration, `max_application_messages_per_second: 0` disables local send pacing. A positive value enables optional pacing. Venue throttling still applies; the supplied specification does not publish a numeric account rate. With local pacing disabled, the preview does not invent a placement-time estimate from an assumed messages-per-second limit.
 
@@ -182,6 +186,8 @@ There is **no local GUI order-count cap**. Preview counts cover the full eligibl
 Treasury calculations assume **one test token represents USD 100 face value**, use clean prices without accrued interest, and convert USD prices into each quote token using a current stablecoin reference. Dynamic Treasury access requires a configured provider key and suitable feed coverage. A price-provider key is separate from your account master key and can be supplied through `price_sources.pyth_api_key_file` in a private GUI configuration. Missing dynamic access does not turn an auction fallback into a live market quote. The GUI displays the selected source, price type, timestamps and reasons for fallback or unavailability.
 
 ### Manage a run
+
+Both stop actions appear only on active maker cards, including waiting and paused jobs. Ended jobs retain the restart options. Interrupted jobs and those awaiting cleanup also show **Clean up owned orders**.
 
 | Action | Effect |
 | --- | --- |
@@ -209,7 +215,7 @@ Closing the browser does not stop server jobs. Graceful server shutdown attempts
 
 The application journals contain parsed inbound business messages as **`RX`** and outbound request intents as **`TX_INTENT`**. A request intent is recorded before sending and is **not proof of transmission or acceptance**. These are not complete bidirectional raw FIX captures. Do not rely on raw QuickFIX `*.messages.log` files: they can be empty with the current adapter. Complete raw wire logging is not provided by this terminal.
 
-The GUI deliberately limits displayed order and activity history. Its displayed subset is not the complete durable journal; true order counts and truncation notices are separate. Large runs still retain substantial state in memory and on disk.
+The order and activity tables show a recent subset. The ACK charts cover the full saved run. SQLite retains historical payloads. The terminal keeps ID indexes, open orders, unresolved operations and recent rows in memory and fetches older records on demand. Large runs still require disk space and memory for indexes and live orders.
 
 ## Tests
 

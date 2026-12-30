@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 import copy
+from datetime import datetime
 from decimal import Decimal as D
 import time
 from types import SimpleNamespace as NS
@@ -173,6 +174,9 @@ class GuiPipelineTests(unittest.IsolatedAsyncioTestCase):
         for op in (first, second):
             saved = self.service.store.saved['operations'][op['id']]
             self.assertEqual(saved['status'], 'completed')
+            self.assertEqual(saved['ack_outcome'], 'accepted')
+            self.assertIsNotNone(datetime.fromisoformat(saved['ack_at']).tzinfo)
+            self.assertLessEqual(saved['ack_at'], saved['finished_at'])
             self.assertEqual(saved['funding_reservation']['status'], 'committed')
             self.assertEqual(saved['cl_ord_id'], op['cl_ord_id'])
             self.assertIsNotNone(saved['funding_reservation']['committed_at'])
@@ -209,6 +213,8 @@ class GuiPipelineTests(unittest.IsolatedAsyncioTestCase):
         await task1
         self.assertEqual(first['status'], 'failed')
         self.assertEqual(first['phase'], 'rejected')
+        self.assertEqual(first['ack_outcome'], 'rejected')
+        self.assertIsNotNone(first['ack_at'])
         self.assertEqual(first['funding_reservation']['status'], 'released')
         self.assertFalse(task2.done())
         self.assertEqual(second['phase'], 'sending')

@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Curated · Trading terminal</title><link rel="icon" href="/assets/favicon.png"><link rel="stylesheet" href="/assets/style.css"><script src="/assets/app.js" defer></script></head>
-<body>
+<body class="booting">
 <header><a class="brand" href="/"><img src="/assets/favicon.png" alt="Curated"><span>CURATED<span class="brand-sub">TERMINAL</span></span></a><nav id="main-navigation" aria-label="Main navigation"><button class="nav active" data-page="trade">Trade</button><button class="nav" data-page="funds">Funds</button><button class="nav" data-page="maker">Market maker</button><button class="nav" data-page="activity">Activity</button></nav><div class="header-right"><span class="network"><i></i> TESTNET</span><span id="account">Not connected</span><button id="connect" class="primary small">Connect</button></div></header>
 <div class="status-strip"><div id="sessions"><span class="dot off"></span> Sessions offline</div><span id="connection-note">Your keys stay on this computer.</span><button id="refresh" class="link">↻ Refresh account</button></div>
 <section id="login-panel" class="login-panel" hidden aria-labelledby="login-heading">
@@ -31,13 +31,59 @@
 <p class="small-text muted">Every eligible native price tick inside the bands receives an order. Targets are cumulative minimum depth on each side, in the market’s quote currency; outer bands include inner bands. Only this script’s acknowledged remaining orders count. Lot sizes and per-order minimums may require more funding.</p>
 <div class="band-head"><span>Within ± %</span><span>Bid target</span><span>Ask target</span><span></span></div><div id="depth-bands"></div>
 <div class="band-actions"><button type="button" id="add-band" class="link">+ Add band</button><span id="depth-target" class="small-text"></span></div>
-<div class="section-label">EXTERNAL PRICING & RUN LIMITS</div>
+<div class="section-label">EXTERNAL PRICING & ORDER SUBMISSION</div>
 <div class="reference-note"><strong>External market reference</strong><span>Binance spot / Swissquote FX. Treasuries use live secondary prices when available. Otherwise, the newer of the last secondary price and the latest auction price is used. One Treasury test token = $100 face value (clean price).</span></div>
 <div class="two-col"><label>Safety review interval <span>seconds</span><input id="refresh-seconds" type="number" min="2" max="300" value="5"><small>Periodic reference and safety review. OE execution reports trigger replenishment without waiting for this interval.</small></label><label class="checkbox"><input id="allow-daily" type="checkbox">Allow daily EUR/CNY benchmark<small>Testnet only. ECB daily data is informational, not live.</small></label></div>
-<label>In-flight requests<input id="max-in-flight" type="number" min="1" step="1" value="32" required><small>Maximum submitted requests awaiting a response; does not limit open orders.</small></label>
+<label>In-flight request limit<input id="max-in-flight" type="number" min="0" step="1" value="0" required aria-describedby="in-flight-hint"><small id="in-flight-hint">0 removes the local limit on orders and cancels awaiting a reply. Enter a positive number to set a limit. Venue rate limits still apply.</small></label>
 <div class="grid-execution-note"><strong>Seed empty books and maintain every tick</strong><span>Orders are based on external prices. OE execution reports update remaining quantities and trigger replenishment. Eligible markets progress independently; blocked ticks and unattainable band targets are shown explicitly.</span></div><p class="small-text muted">Runs continue until you stop them. Elapsed time, cumulative fills and reference-price changes do not end a run.</p><div class="form-actions"><button class="secondary" type="button" id="preview-strategy">Preview depth</button><button class="secondary" type="button" id="save-profile">Save profile</button><button id="run-script" class="primary" type="submit">▶ Run script</button></div><p class="fine-print">Post-only quotes. Pause keeps orders. Cancel owned orders pauses and removes only this script’s orders. Mass cancel reviews all account orders in the selected markets.</p></form><div id="strategy-preview" hidden></div></div>
 <div class="runs-column"><div class="panel sources-panel"><div class="panel-head"><div><h2>External price coverage</h2><p class="muted small-text" id="source-summary">Checking all 42 markets…</p></div><select id="source-filter" aria-label="Filter external prices"><option value="selected">Selected markets</option><option value="all">All markets</option><option value="blocked">Needs attention</option></select></div><div id="price-sources" class="price-sources"></div></div><div class="panel"><div class="panel-head"><h2>Script manager</h2><span id="job-count" class="count">0 runs</span></div><div id="jobs-list"><div class="empty big">No scripts yet.<br><small>Configure depth and start your first run.</small></div></div></div><div class="panel logs-panel"><div class="panel-head"><h2>Run logs</h2><select id="log-job" aria-label="Filter logs by script"><option value="">All scripts</option></select></div><div id="job-logs" class="log-console"></div></div></div></div>
 </section>
-<section id="page-activity" class="page"><div class="page-heading"><div><p class="eyebrow">OBSERVABILITY</p><h1>Every request, accounted for<span class="title-dot">.</span></h1><p class="muted">Persistent operations, execution acknowledgements, and reconciliation.</p></div></div><div class="metric-cards"><div class="metric"><span>LAST ORDER ACK</span><strong id="metric-last">—</strong></div><div class="metric"><span>MEDIAN ORDER ACK</span><strong id="metric-p50">—</strong></div><div class="metric"><span>P95 ORDER ACK</span><strong id="metric-p95">—</strong></div><div class="metric"><span>RECORDED ORDER ACKS</span><strong id="metric-count">0</strong></div></div><p class="latency-note">ACK latency measures the local QuickFIX outbound callback → first non-pending OE business response. It excludes browser rendering, local queueing and rate limiting, and includes network and gateway processing. Acknowledged does not necessarily mean filled. Rejections also have measured latency; timeouts show an unknown outcome.</p><div class="panel"><div class="panel-head"><h2>Operation history</h2><select id="activity-filter" aria-label="Filter operations"><option value="all">All operations</option><option value="order">Orders</option><option value="cancel">Cancels</option><option value="transfer">Transfers</option><option value="scripts">Scripts</option></select></div><div class="table-wrap"><table><thead><tr><th>Time / Operation</th><th>Market / Asset</th><th>Result</th><th>ACK latency</th><th>Request total</th><th>Details</th><th></th></tr></thead><tbody id="activity-body"></tbody></table></div></div></section>
+<section id="page-activity" class="page">
+<div class="page-heading"><div><p class="eyebrow">ACTIVITY</p><h1>ACK latency and operations<span class="title-dot">.</span></h1><p class="muted">Compare maker runs and inspect individual requests.</p></div></div>
+<section id="ack-panel" class="panel" aria-labelledby="ack-title" hidden>
+  <div class="panel-head">
+    <div><h2 id="ack-title">ACKs since run start</h2><p id="ack-range"></p><p id="ack-saved" hidden>Run statuses reflect the last saved state.</p></div>
+    <div class="ack-filters">
+      <label>Maker run<select id="ack-job"></select></label>
+      <label>Request type<select id="ack-scope">
+        <option value="all">All requests</option><option value="order">New orders</option>
+        <option value="cancel">Cancels</option><option value="mass_cancel">Mass cancels</option>
+      </select></label>
+      <label>Outcome<select id="ack-outcome">
+        <option value="all">All responses</option><option value="accepted">Accepted only</option>
+        <option value="rejected">Rejects only</option>
+      </select></label>
+      <label>Plot interval<select id="ack-interval">
+        <option value="auto">Auto</option><option value="1">1s</option><option value="10">10s</option>
+        <option value="60">1m</option><option value="300">5m</option><option value="900">15m</option><option value="3600">1h</option>
+      </select></label>
+      <button class="secondary small" id="ack-refresh" type="button">↻ Refresh</button>
+    </div>
+  </div>
+  <p id="ack-status" role="status"></p>
+  <p id="ack-jobs-error" role="status" hidden>Could not refresh the run list. Retrying…</p>
+  <div id="ack-breakdown" hidden>
+    <span>All outcomes for this request type</span>
+    <span>Accepted <strong id="ack-accepted"></strong></span>
+    <span>Rejected <strong id="ack-rejected"></strong></span>
+    <span id="ack-unclassified-label" hidden>Unclassified <strong id="ack-unclassified"></strong></span>
+  </div>
+  <div id="ack-charts" hidden></div>
+  <div class="ack-foot" hidden id="ack-foot">
+    <span id="ack-readout" role="tooltip"></span>
+    <span id="ack-definition"></span>
+  </div>
+</section>
+<p class="latency-note">ACK latency runs from the local QuickFIX outbound callback to the first final order-entry response. It includes network and gateway time and excludes local queueing and browser rendering. Acceptance does not imply a fill.</p>
+<div class="panel"><div class="panel-head"><h2>Operation history</h2><select id="activity-filter" aria-label="Filter operations"><option value="all">All operations</option><option value="order">Orders</option><option value="cancel">Cancels</option><option value="transfer">Transfers</option><option value="scripts">Scripts</option></select></div>
+<div class="recent-acks">
+  <span>Recent order ACKs · account-wide</span>
+  <span>Last <strong id="metric-last">—</strong></span>
+  <span>Median <strong id="metric-p50">—</strong></span>
+  <span>P95 <strong id="metric-p95">—</strong></span>
+  <span>Sample size <strong id="metric-count">0</strong></span>
+</div>
+<div class="table-wrap"><table><thead><tr><th>Time / Operation</th><th>Market / Asset</th><th>Result</th><th>ACK latency</th><th>Request total</th><th>Details</th><th></th></tr></thead><tbody id="activity-body"></tbody></table></div></div>
+</section>
 </main><div id="toast" role="status" aria-live="polite" hidden></div><dialog id="detail-dialog"><div class="dialog-head"><h2>Operation details</h2><button id="close-dialog" aria-label="Close details">×</button></div><pre id="detail-json"></pre></dialog><dialog id="mass-cancel-dialog" aria-labelledby="mass-cancel-title"><div class="dialog-head"><h2 id="mass-cancel-title">Review stop &amp; mass cancel</h2><button id="close-mass-cancel" aria-label="Close mass cancel review">×</button></div><div class="mass-cancel-content"><div id="mass-cancel-body"></div><p id="mass-cancel-status" class="mass-cancel-status" role="status"></p><div class="mass-cancel-actions"><button id="keep-mass-cancel" class="secondary">Keep orders</button><button id="confirm-mass-cancel" class="danger">Confirm stop &amp; mass cancel</button></div></div></dialog><footer><span>CURATED / LOCAL TERMINAL</span><span id="footer-status">Ready when you are.</span><span>FIX 4.4 · Testnet</span></footer>
 </body></html>

@@ -33,7 +33,7 @@ p.add_argument('--go', action='store_true', help='place orders')
 p.add_argument('--market', default='bnb_usdt')
 p.add_argument('--band', default='0.2', help='percent around the external price')
 p.add_argument('--target', default='2000', help='depth on each side, in the quote token')
-p.add_argument('--in-flight', type=int, default=32)
+p.add_argument('--in-flight', type=int, help='optional request window, 0 for uncapped (default on updated servers)')
 p.add_argument('--count', type=int, default=80, help='ACKs to collect')
 p.add_argument('--timeout', type=float, default=60, help='seconds')
 p.add_argument('--port', type=int, default=8790, help='the running GUI, without --key-file')
@@ -104,6 +104,8 @@ def pct(v, q):
 
 web.open(URL + '/', timeout=10).read()
 boot = call('/api/bootstrap')
+if a.in_flight is None:
+    a.in_flight = 0 if boot.get('uncapped_maker') else 32
 csrf = boot['csrf']
 if boot['login_required']:
     if not a.key_file:
@@ -125,7 +127,7 @@ if not a.go:
     sys.exit('\nPreview only, no order placed. Add --go to run.')
 
 job, acks = act('script_start', settings)['job_id'], {}
-print(f'job {job[:8]} on {a.market}, in flight {a.in_flight}', flush=True)
+print(f'job {job[:8]} on {a.market}, in-flight limit {a.in_flight or "uncapped"}', flush=True)
 last = time.time()
 end = last + a.timeout
 try:
