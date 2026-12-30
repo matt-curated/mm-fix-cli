@@ -204,7 +204,7 @@ Closing the browser does not stop server jobs. Graceful server shutdown attempts
 ## Persistence and logs
 
 - `state/gui/gui-state.sqlite3`: GUI operations, jobs, profiles, ownership, orders and bounded logs. SQLite uses WAL and full synchronization, with incremental changed-record writes. Existing `gui-state.json` is imported once and retained with a migration backup.
-- `state/gui/fix/`: separate per-connection FIX journals and QuickFIX state. CLI runs use fresh journals under `state/` unless `--state-dir` is supplied.
+- `state/gui/fix/`: separate per-connection FIX journals and QuickFIX state. CLI runs use fresh journals under `state/` unless `--state-dir` is supplied. A journal that passes 512 MB continues in `<name>.part2.sqlite3`, `<name>.part3.sqlite3` and so on. Finished parts can be archived or deleted during the run; the program never deletes them.
 - Optional CLI JSONL transcripts: structured output for inspection.
 
 The application journals contain parsed inbound business messages as **`RX`** and outbound request intents as **`TX_INTENT`**. A request intent is recorded before sending and is **not proof of transmission or acceptance**. These are not complete bidirectional raw FIX captures. Do not rely on raw QuickFIX `*.messages.log` files: they can be empty with the current adapter. Complete raw wire logging is not provided by this terminal.

@@ -65,27 +65,62 @@ def timestamp():
     return dt.strftime("%Y%m%d-%H:%M:%S.") + "%03d" % (result % 1000)
 
 class Journal:
-    """Exclusive new audit file. Reopening a previous run is deliberately refused."""
-    def __init__(self, path):
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
+    """Exclusive new audit file. Reopening a previous run is deliberately refused.
+
+    A run that records more than ``max_bytes`` continues in ``<name>.part2.sqlite3``,
+    ``<name>.part3.sqlite3`` and so on, so that finished parts can be archived or removed
+    while it goes on. Nothing is deleted here.
+    """
+    MAX_BYTES = 512 * 1024 * 1024
+
+    def __init__(self, path, max_bytes=MAX_BYTES):
+        self.first = self.path = Path(path)
+        self.max_bytes = max_bytes
+        self.part, self.written, self.limit = 1, 0, max_bytes
+        self.first.parent.mkdir(parents=True, exist_ok=True)
+        self.db = self._create(self.first)
+
+    @staticmethod
+    def _create(path):
         fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.close(fd)
-        self.db = sqlite3.connect(str(path))
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA synchronous=FULL")
-        self.db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, utc TEXT, kind TEXT, data TEXT)")
-        self.db.commit()
+        db = sqlite3.connect(str(path))
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, utc TEXT, kind TEXT, data TEXT)")
+            db.commit()
+        except BaseException:
+            db.close()
+            raise
+        return db
+
+    def _next_part(self):
+        """Open the next part before closing this one, so a failure loses no record."""
+        self.part += 1
+        path = self.first.with_name(f"{self.first.stem}.part{self.part}{self.first.suffix}")
+        try:
+            db = self._create(path)
+        except (OSError, sqlite3.Error) as exc:
+            LOG.warning("journal stays in %s: cannot start %s: %s", self.path.name, path.name, exc)
+            self.limit = self.written + self.max_bytes
+            return
+        previous, self.db, self.path = self.db, db, path
+        self.written, self.limit = 0, self.max_bytes
+        previous.close()
 
     def record(self, kind, data):
         self.record_all([(kind, data)])
 
     def record_all(self, rows):
         """Several events in one commit, durable when this returns."""
-        self.db.executemany("INSERT INTO events(utc,kind,data) VALUES(?,?,?)", [
-            (datetime.now(timezone.utc).isoformat(), kind, json.dumps(data, default=str))
-            for kind, data in rows])
+        texts = [(datetime.now(timezone.utc).isoformat(), kind, json.dumps(data, default=str))
+                 for kind, data in rows]
+        if self.written >= self.limit:
+            self._next_part()
+        self.db.executemany("INSERT INTO events(utc,kind,data) VALUES(?,?,?)", texts)
         self.db.commit()
+        self.written += sum(len(text) for _, _, text in texts)
 
     def close(self):
         self.db.close()

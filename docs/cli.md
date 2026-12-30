@@ -184,4 +184,8 @@ request intents (`TX_INTENT`). An intent is not proof of transmission or server
 acceptance. Raw QuickFIX `*.messages.log` files can be empty with the current
 adapter; complete bidirectional raw wire logging is not provided.
 
+A journal that passes 512 MB continues in `<name>.part2.sqlite3`,
+`<name>.part3.sqlite3` and so on. Finished parts can be archived or deleted
+during the run; the program never deletes them.
+
 Use `./curated --help` and `./curated COMMAND --help` for the complete flags.
